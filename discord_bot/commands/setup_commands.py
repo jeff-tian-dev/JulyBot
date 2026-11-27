@@ -20,6 +20,7 @@ from modules.guild_config.setup import SetupError, add_family_clan
 from modules.subscriptions import products
 from modules.tickets import service as ticket_service
 from modules.tickets import storage as ticket_storage
+from modules.tickets.systems import EVENT_TICKETS, TICKETS, TicketSystem
 
 logger = logging.getLogger(__name__)
 
@@ -127,57 +128,64 @@ def toggle_reply(config: dict, feature: str, mode: str) -> str:
     return f"**{label}** is now **on** — it posts in <#{channel_id}>."
 
 
-def tickets_line(guild: disnake.Guild, tickets: dict | None) -> str:
-    """The Tickets field of /setup status.
+def tickets_line(
+    guild: disnake.Guild, tickets: dict | None, system: TicketSystem = TICKETS
+) -> str:
+    """The Tickets (or Event tickets) field of /setup status.
 
     `tickets` is {"config", "staff_role_ids", "type_count", "open_count"}, or
-    None when /ticket setup was never run.
+    None when that system's setup command was never run.
     """
+    noun, plural = system.noun, system.plural
     config = (tickets or {}).get("config")
     if not config:
-        return "Not set up — `/ticket setup`"
+        return f"Not set up — {system.cmd('setup')}"
     panel = guild.get_channel(config.get("panel_channel_id") or 0)
     category = guild.get_channel(config.get("category_id") or 0)
     log = guild.get_channel(config.get("log_channel_id") or 0)
     lines = []
     if panel is None or category is None or log is None:
-        lines.append("⚠️ A ticket channel or the category was deleted — `/ticket setup`")
+        lines.append(f"⚠️ A {noun} channel or the category was deleted — {system.cmd('setup')}")
     else:
         problems = ticket_service.setup_problems(guild, panel, category, log)
         lines.append(
-            f"✅ Buttons in {panel.mention}, tickets under **{category.name}**, "
+            f"✅ Buttons in {panel.mention}, {plural} under **{category.name}**, "
             f"transcripts to {log.mention}"
         )
         lines.extend(f"⚠️ {problem}" for problem in problems)
     if not config.get("panel_message_id"):
-        lines.append("⚠️ The panel isn't posted — `/ticket panel`")
+        lines.append(f"⚠️ The panel isn't posted — {system.cmd('panel')}")
     type_count = tickets.get("type_count", 0)
     if type_count:
-        lines.append(f"{type_count} ticket type{'s' if type_count != 1 else ''} — `/ticket type list`")
+        lines.append(
+            f"{type_count} {noun} type{'s' if type_count != 1 else ''} — {system.cmd('type list')}"
+        )
     else:
-        lines.append("⚠️ No ticket types, so the panel has no buttons — `/ticket type add`")
+        lines.append(f"⚠️ No {noun} types, so the panel has no buttons — {system.cmd('type add')}")
     role_ids = tickets.get("staff_role_ids") or []
     if role_ids:
         # An embed field holds 1024 characters; a long role list would overflow it.
         shown = ", ".join(f"<@&{rid}>" for rid in role_ids[:MAX_STATUS_STAFF_ROLES])
         extra = len(role_ids) - MAX_STATUS_STAFF_ROLES
-        lines.append(f"Staff: {shown}" + (f" and {extra} more — `/ticket role list`" if extra > 0 else ""))
+        lines.append(
+            f"Staff: {shown}" + (f" and {extra} more — {system.cmd('role list')}" if extra > 0 else "")
+        )
     else:
-        lines.append("No staff roles (only admins see tickets) — `/ticket role add`")
+        lines.append(f"No staff roles (only admins see {plural}) — {system.cmd('role add')}")
     lines.append(
-        f"Open tickets: {tickets.get('open_count', 0)} "
+        f"Open {plural}: {tickets.get('open_count', 0)} "
         f"(at most {ticket_service.CATEGORY_CHANNEL_LIMIT} channels fit in the category)"
     )
     return "\n".join(lines)
 
 
-async def ticket_status(pool, guild_id: int) -> dict:
-    """What tickets_line needs, for one server."""
+async def ticket_status(pool, guild_id: int, system: TicketSystem = TICKETS) -> dict:
+    """What tickets_line needs, for one server and one ticket system."""
     return {
-        "config": await ticket_storage.get_config(pool, guild_id),
-        "staff_role_ids": await ticket_storage.list_staff_roles(pool, guild_id),
-        "type_count": len(await ticket_storage.list_types(pool, guild_id)),
-        "open_count": await ticket_storage.count_open(pool, guild_id),
+        "config": await ticket_storage.get_config(pool, guild_id, system=system),
+        "staff_role_ids": await ticket_storage.list_staff_roles(pool, guild_id, system=system),
+        "type_count": len(await ticket_storage.list_types(pool, guild_id, system=system)),
+        "open_count": await ticket_storage.count_open(pool, guild_id, system=system),
     }
 
 
@@ -187,6 +195,7 @@ def build_status_embed(
     clans: list[dict],
     product_count: int = 0,
     tickets: dict | None = None,
+    event_tickets: dict | None = None,
 ) -> disnake.Embed:
     """The /setup status checklist: what's set on this server and what's missing."""
     embed = disnake.Embed(
@@ -250,6 +259,11 @@ def build_status_embed(
         purchases = "Not set up — `/product add` the buttons `/subscribe` should show"
     embed.add_field(name="Purchases", value=purchases, inline=False)
     embed.add_field(name="Tickets", value=tickets_line(guild, tickets), inline=False)
+    embed.add_field(
+        name="Event tickets",
+        value=tickets_line(guild, event_tickets, EVENT_TICKETS),
+        inline=False,
+    )
 
     embed.set_footer(text="Run /help to see every command.")
     return embed
@@ -261,7 +275,7 @@ def welcome_embed() -> disnake.Embed:
         title="Thanks for adding me!",
         description=(
             "Admins: run `/setup status` to see what to set up here — mod log, "
-            "watchdog, roll call, X/YouTube post channels, tickets and `/subscribe` buttons. "
+            "watchdog, roll call, X/YouTube post channels, tickets, event tickets and `/subscribe` buttons. "
             "Everything is per server.\n\n"
             "Everyone: run `/help` to see what I can do."
         ),
@@ -319,8 +333,11 @@ class SetupCommands(commands.Cog):
         clans = await storage.list_clans(self.bot.pool, inter.guild.id)
         rows = await products.list_products(self.bot.pool, inter.guild.id)
         tickets = await ticket_status(self.bot.pool, inter.guild.id)
+        event_tickets = await ticket_status(self.bot.pool, inter.guild.id, EVENT_TICKETS)
         await inter.edit_original_response(
-            embed=build_status_embed(inter.guild, config, clans, len(rows), tickets)
+            embed=build_status_embed(
+                inter.guild, config, clans, len(rows), tickets, event_tickets
+            )
         )
 
     async def _set_channel(

@@ -17,8 +17,17 @@ from disnake.ui.action_row import normalize_components_to_dict
 from database import models
 from modules.tickets import images, render, service, storage
 from modules.tickets.render import TicketError
+from modules.tickets.systems import TICKETS
 
 GUILD_ID = 7
+
+
+@pytest.fixture(autouse=True)
+def _no_info_buttons():
+    """These tests predate info buttons: by default a server has none. Tests about
+    info buttons patch storage.list_buttons themselves, inside this patch."""
+    with patch.object(storage, "list_buttons", AsyncMock(return_value=[])):
+        yield
 OPENER_ID = 4242
 STAFF_ROLE_ID = 900
 
@@ -468,7 +477,7 @@ class _Open:
             "get_open_ticket": AsyncMock(return_value=existing),
             "list_staff_roles": AsyncMock(return_value=[STAFF_ROLE_ID, 12345]),  # 12345 was deleted
             "attach_channel": AsyncMock(),
-            "delete_ticket": AsyncMock(side_effect=lambda *a: self.calls.append("delete_row")),
+            "delete_ticket": AsyncMock(side_effect=lambda *a, **k: self.calls.append("delete_row")),
             "claim_close": AsyncMock(return_value=_ticket()),
         }
 
@@ -517,7 +526,7 @@ async def test_open_claims_the_row_then_makes_a_private_channel() -> None:
     assert overwrites[env.member].send_messages is True
     assert overwrites[env.role].view_channel is True
     assert len(overwrites) == 4  # the deleted staff role is skipped
-    env.storage["attach_channel"].assert_awaited_once_with("pool", 11, 5000)
+    env.storage["attach_channel"].assert_awaited_once_with("pool", 11, 5000, system=TICKETS)
 
 
 @pytest.mark.asyncio
@@ -585,7 +594,7 @@ async def test_a_ticket_whose_channel_is_gone_is_cleared_and_reopened() -> None:
     result = await env.run()
 
     assert result.created is True
-    env.storage["claim_close"].assert_awaited_once_with("pool", 9, None)
+    env.storage["claim_close"].assert_awaited_once_with("pool", 9, None, system=TICKETS)
     env.guild.create_text_channel.assert_awaited_once()
 
 
@@ -681,9 +690,9 @@ class _Close:
             "get_ticket": AsyncMock(return_value=self.ticket),
             "get_config": AsyncMock(return_value=_config()),
             "claim_close": AsyncMock(
-                side_effect=lambda *a: (self.calls.append("claim"), self.ticket if claimed else None)[1]
+                side_effect=lambda *a, **k: (self.calls.append("claim"), self.ticket if claimed else None)[1]
             ),
-            "reopen": AsyncMock(side_effect=lambda *a: self.calls.append("reopen")),
+            "reopen": AsyncMock(side_effect=lambda *a, **k: self.calls.append("reopen")),
         }
 
     async def run(self, ticket_id=11):
@@ -806,7 +815,7 @@ async def test_first_publish_posts_the_panel_and_remembers_the_message() -> None
     partial.edit.assert_not_awaited()
     container = channel.send.await_args.kwargs["components"][0]
     assert container.children[-1].children[0].custom_id == "ticket:open:3"
-    remember.assert_awaited_once_with("pool", GUILD_ID, 777)
+    remember.assert_awaited_once_with("pool", GUILD_ID, 777, system=TICKETS)
 
 
 @pytest.mark.asyncio
@@ -834,7 +843,7 @@ async def test_a_deleted_panel_is_posted_again() -> None:
         await service.publish_panel("pool", guild)
 
     channel.send.assert_awaited_once()
-    remember.assert_awaited_once_with("pool", GUILD_ID, 777)
+    remember.assert_awaited_once_with("pool", GUILD_ID, 777, system=TICKETS)
 
 
 @pytest.mark.asyncio

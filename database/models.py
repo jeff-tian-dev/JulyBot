@@ -796,8 +796,119 @@ BEGIN
 END $$;
 """
 
+# --- event tickets ------------------------------------------------------------
+# A second, separate ticket system (modules/tickets/systems.py EVENT_TICKETS,
+# /eventticket). Same shape as the four ticket tables above, column for column,
+# so the shared storage code runs on either set; only the table and index names
+# differ. Created with every column up front, so no migration is needed. Keep
+# these in step with the ticket tables: a column added there must be added here
+# too (guarded the same way), or storage queries on event tickets will fail.
+CREATE_EVENT_TICKET_CONFIG = """
+CREATE TABLE IF NOT EXISTS event_ticket_config (
+    guild_id BIGINT PRIMARY KEY,
+    panel_channel_id BIGINT,
+    category_id BIGINT,
+    log_channel_id BIGINT,
+    panel_message_id BIGINT,
+    panel_title VARCHAR(256),
+    panel_body TEXT,
+    panel_image VARCHAR(100),
+    panel_thumbnail VARCHAR(100),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+"""
+
+CREATE_EVENT_TICKET_TYPES = """
+CREATE TABLE IF NOT EXISTS event_ticket_types (
+    id SERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    name VARCHAR(80) NOT NULL,
+    emoji VARCHAR(100),
+    title VARCHAR(256),
+    body TEXT,
+    image VARCHAR(100),
+    thumbnail VARCHAR(100),
+    created_by BIGINT NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW(),
+    removed_at TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_event_ticket_types_guild_name
+    ON event_ticket_types (guild_id, lower(name)) WHERE removed_at IS NULL;
+"""
+
+CREATE_EVENT_TICKET_STAFF_ROLES = """
+CREATE TABLE IF NOT EXISTS event_ticket_staff_roles (
+    guild_id BIGINT NOT NULL,
+    role_id BIGINT NOT NULL,
+    added_by BIGINT,
+    added_at TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (guild_id, role_id)
+);
+"""
+
+CREATE_EVENT_TICKETS = """
+CREATE TABLE IF NOT EXISTS event_tickets (
+    id SERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    type_id INTEGER REFERENCES event_ticket_types(id) ON DELETE SET NULL,
+    type_name VARCHAR(80) NOT NULL,
+    channel_id BIGINT,
+    opener_id BIGINT NOT NULL,
+    opened_at TIMESTAMP DEFAULT NOW(),
+    closed_at TIMESTAMP,
+    closed_by BIGINT,
+    number INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_event_tickets_one_open
+    ON event_tickets (guild_id, opener_id, type_id) WHERE closed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_event_tickets_channel ON event_tickets (channel_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_event_tickets_guild_number
+    ON event_tickets (guild_id, number);
+"""
+
+# Info buttons on a ticket panel: pressing one shows its message to the clicker
+# only (an ephemeral reply) and opens nothing. One table per ticket system, like
+# the others. Hard-deleted on remove: nothing references a row, and a click on a
+# removed button just says it's gone. Added after the ticket tables shipped, but
+# as new tables, so CREATE TABLE IF NOT EXISTS needs no lock on anything live.
+CREATE_TICKET_PANEL_BUTTONS = """
+CREATE TABLE IF NOT EXISTS ticket_panel_buttons (
+    id SERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    label VARCHAR(80) NOT NULL,
+    emoji VARCHAR(100),
+    title VARCHAR(256),
+    body TEXT,
+    created_by BIGINT NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_panel_buttons_guild_label
+    ON ticket_panel_buttons (guild_id, lower(label));
+"""
+
+CREATE_EVENT_TICKET_PANEL_BUTTONS = """
+CREATE TABLE IF NOT EXISTS event_ticket_panel_buttons (
+    id SERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    label VARCHAR(80) NOT NULL,
+    emoji VARCHAR(100),
+    title VARCHAR(256),
+    body TEXT,
+    created_by BIGINT NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_event_ticket_panel_buttons_guild_label
+    ON event_ticket_panel_buttons (guild_id, lower(label));
+"""
+
 ALL_TABLES = (
     "stripe_payment_links",
+    "event_ticket_panel_buttons",
+    "ticket_panel_buttons",
+    "event_tickets",
+    "event_ticket_staff_roles",
+    "event_ticket_types",
+    "event_ticket_config",
     "tickets",
     "ticket_staff_roles",
     "ticket_types",
@@ -954,6 +1065,17 @@ async def create_tables(pool: asyncpg.Pool, home_guild_id: int = 0) -> None:
         # After ticket_types: it references them.
         await conn.execute(CREATE_TICKETS)
         await conn.execute(MIGRATE_TICKET_NUMBERS)
+
+        logger.info("Creating event ticket tables if not exist")
+        await conn.execute(CREATE_EVENT_TICKET_CONFIG)
+        await conn.execute(CREATE_EVENT_TICKET_TYPES)
+        await conn.execute(CREATE_EVENT_TICKET_STAFF_ROLES)
+        # After event_ticket_types: it references them.
+        await conn.execute(CREATE_EVENT_TICKETS)
+
+        logger.info("Creating ticket panel button tables if not exist")
+        await conn.execute(CREATE_TICKET_PANEL_BUTTONS)
+        await conn.execute(CREATE_EVENT_TICKET_PANEL_BUTTONS)
 
 
 async def drop_tables(pool: asyncpg.Pool) -> None:

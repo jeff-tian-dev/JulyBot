@@ -31,6 +31,7 @@ CATEGORIES = {
     "YoutubeCommands": "YouTube feed",
     "ModerationCommands": "Moderation",
     "TicketCommands": "Tickets",
+    "EventTicketCommands": "Event tickets",
     "SubscribeCommands": "Purchases",
     "PurchaseCommands": "Purchases",
     "AgreementCommands": "Purchases",

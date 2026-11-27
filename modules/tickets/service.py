@@ -1,5 +1,5 @@
 """The Discord-side ticket operations: check setup, publish the panel, open a
-ticket, close a ticket.
+ticket, close a ticket — for any ticket system (systems.py), passed as `system`.
 
 Same shape as modules/moderation/purge.py: functions take disnake objects and a
 pool, never a bot, so tests drive them with mocked guilds and a mocked pool.
@@ -17,6 +17,7 @@ import disnake
 
 from modules.tickets import images, render, storage
 from modules.tickets.render import TicketError
+from modules.tickets.systems import TICKETS, TicketSystem
 
 logger = logging.getLogger(__name__)
 
@@ -99,12 +100,12 @@ def is_staff(member, staff_role_ids: list[int]) -> bool:
     return bool(held.intersection(staff_role_ids))
 
 
-async def can_close(pool: asyncpg.Pool, member) -> bool:
+async def can_close(pool: asyncpg.Pool, member, *, system: TicketSystem = TICKETS) -> bool:
     """Read from the DB on every click, so a role change applies immediately."""
     perms = getattr(member, "guild_permissions", None)
     if perms is not None and perms.administrator:
         return True
-    return is_staff(member, await storage.list_staff_roles(pool, member.guild.id))
+    return is_staff(member, await storage.list_staff_roles(pool, member.guild.id, system=system))
 
 
 def _file(data: bytes | None, filename: str | None) -> disnake.File | None:
@@ -113,9 +114,11 @@ def _file(data: bytes | None, filename: str | None) -> disnake.File | None:
     return disnake.File(io.BytesIO(data), filename=filename)
 
 
-async def load_media(guild_id: int, stored: str | None) -> tuple[str | None, bytes | None]:
+async def load_media(
+    guild_id: int, stored: str | None, *, system: TicketSystem = TICKETS
+) -> tuple[str | None, bytes | None]:
     """(filename to reference, bytes) — both None when there's no image or its file is gone."""
-    data = await images.load(guild_id, stored)
+    data = await images.load(guild_id, stored, system=system)
     return (stored if data else None), data
 
 
@@ -127,27 +130,40 @@ def media_files(*media: tuple[str | None, bytes | None]) -> list[disnake.File]:
 
 # --- panel --------------------------------------------------------------------
 
-async def publish_panel(pool: asyncpg.Pool, guild: disnake.Guild) -> disnake.Message:
+async def publish_panel(
+    pool: asyncpg.Pool, guild: disnake.Guild, *, system: TicketSystem = TICKETS
+) -> disnake.Message:
     """Post the panel, or edit the one already posted, to match the database.
 
     The banner is re-uploaded from disk every time (`attachments=[]` drops the
     old upload), so an edit never depends on an old attachment still resolving.
     If the stored message is gone, a new one is posted.
     """
-    config = await storage.get_config(pool, guild.id)
+    config = await storage.get_config(pool, guild.id, system=system)
     if config is None or not config.get("panel_channel_id"):
-        raise TicketError("Tickets aren't set up yet — run `/ticket setup` first.")
+        raise TicketError(
+            f"{system.title_plural} aren't set up yet — run {system.cmd('setup')} first."
+        )
     if not config.get("panel_title") and not config.get("panel_body"):
-        raise TicketError("The panel has no message yet — write one with `/ticket panel`.")
+        raise TicketError(f"The panel has no message yet — write one with {system.cmd('panel')}.")
     channel = guild.get_channel(config["panel_channel_id"])
     if channel is None:
-        raise TicketError("The open-ticket channel was deleted — run `/ticket setup` again.")
+        raise TicketError(
+            f"The open-{system.noun.replace(' ', '-')} channel was deleted — run "
+            f"{system.cmd('setup')} again."
+        )
 
-    types = await storage.list_types(pool, guild.id)
-    banner = await load_media(guild.id, config.get("panel_image"))
-    thumbnail = await load_media(guild.id, config.get("panel_thumbnail"))
+    types = await storage.list_types(pool, guild.id, system=system)
+    info_buttons = await storage.list_buttons(pool, guild.id, system=system)
+    banner = await load_media(guild.id, config.get("panel_image"), system=system)
+    thumbnail = await load_media(guild.id, config.get("panel_thumbnail"), system=system)
     components = render.build_panel_components(
-        config, types, image_filename=banner[0], thumbnail_filename=thumbnail[0]
+        config,
+        types,
+        image_filename=banner[0],
+        thumbnail_filename=thumbnail[0],
+        info_buttons=info_buttons,
+        system=system,
     )
 
     message_id = config.get("panel_message_id")
@@ -160,30 +176,35 @@ async def publish_panel(pool: asyncpg.Pool, guild: disnake.Guild) -> disnake.Mes
                 allowed_mentions=NO_PINGS,
             )
         except disnake.NotFound:
-            logger.info("Ticket panel message %s is gone in guild=%s; reposting", message_id, guild.id)
+            logger.info(
+                "%s panel message %s is gone in guild=%s; reposting",
+                system.title, message_id, guild.id,
+            )
 
     files = media_files(banner, thumbnail)
     kwargs = {"files": files} if files else {}
     message = await channel.send(components=components, allowed_mentions=NO_PINGS, **kwargs)
-    await storage.set_panel_message(pool, guild.id, message.id)
+    await storage.set_panel_message(pool, guild.id, message.id, system=system)
     return message
 
 
-async def refresh_panel(pool: asyncpg.Pool, guild: disnake.Guild) -> str | None:
+async def refresh_panel(
+    pool: asyncpg.Pool, guild: disnake.Guild, *, system: TicketSystem = TICKETS
+) -> str | None:
     """Re-render the panel after a type changed. Returns a note if it couldn't.
 
     A server that hasn't written its panel yet simply has nothing to refresh.
     Never raises: the type change itself already succeeded.
     """
-    config = await storage.get_config(pool, guild.id)
+    config = await storage.get_config(pool, guild.id, system=system)
     if config is None or not (config.get("panel_title") or config.get("panel_body")):
-        return "There's no panel yet — post one with `/ticket panel`."
+        return f"There's no panel yet — post one with {system.cmd('panel')}."
     try:
-        await publish_panel(pool, guild)
+        await publish_panel(pool, guild, system=system)
     except TicketError as exc:
         return str(exc)
     except disnake.HTTPException as exc:
-        logger.exception("Couldn't refresh the ticket panel in guild=%s", guild.id)
+        logger.exception("Couldn't refresh the %s panel in guild=%s", system.noun, guild.id)
         return f"I couldn't update the panel: {exc.text or exc}"
     return None
 
@@ -199,7 +220,9 @@ def _is_stale_pending(ticket: dict, now: datetime) -> bool:
     return now - opened > timedelta(seconds=PENDING_OPEN_GRACE_SECONDS)
 
 
-async def _claim_ticket(pool, guild, member, ticket_type) -> tuple[dict | None, object | None]:
+async def _claim_ticket(
+    pool, guild, member, ticket_type, system: TicketSystem
+) -> tuple[dict | None, object | None]:
     """(new ticket row, None) or (None, the channel of the ticket they already have)."""
     for _ in range(2):
         row = await storage.create_ticket(
@@ -208,10 +231,13 @@ async def _claim_ticket(pool, guild, member, ticket_type) -> tuple[dict | None, 
             type_id=ticket_type["id"],
             type_name=ticket_type["name"],
             opener_id=member.id,
+            system=system,
         )
         if row is not None:
             return row, None
-        existing = await storage.get_open_ticket(pool, guild.id, member.id, ticket_type["id"])
+        existing = await storage.get_open_ticket(
+            pool, guild.id, member.id, ticket_type["id"], system=system
+        )
         if existing is None:
             continue  # it closed between the two queries; try again
         channel = guild.get_channel(existing["channel_id"]) if existing["channel_id"] else None
@@ -220,32 +246,41 @@ async def _claim_ticket(pool, guild, member, ticket_type) -> tuple[dict | None, 
         if existing["channel_id"] is None and not _is_stale_pending(existing, datetime.utcnow()):
             raise TicketError("Your ticket is being created — give it a moment.")
         # Its channel is gone (or was never made): clear the row and retry.
-        await storage.claim_close(pool, existing["id"], None)
+        await storage.claim_close(pool, existing["id"], None, system=system)
     raise TicketError("I couldn't open the ticket — please try again.")
 
 
 async def open_ticket(
-    pool: asyncpg.Pool, guild: disnake.Guild, member: disnake.Member, type_id: int
+    pool: asyncpg.Pool,
+    guild: disnake.Guild,
+    member: disnake.Member,
+    type_id: int,
+    *,
+    system: TicketSystem = TICKETS,
 ) -> OpenResult:
     """Open a ticket of this type for the member, or return the one they have."""
-    ticket_type = await storage.get_type(pool, type_id)
+    ticket_type = await storage.get_type(pool, type_id, system=system)
     if ticket_type is None or ticket_type["guild_id"] != guild.id or ticket_type["removed_at"]:
         raise TicketError("That ticket type no longer exists.")
-    config = await storage.get_config(pool, guild.id)
+    config = await storage.get_config(pool, guild.id, system=system)
     category = guild.get_channel(config["category_id"]) if config and config.get("category_id") else None
     if category is None:
-        raise TicketError("Tickets aren't fully set up on this server — please tell an admin.")
+        raise TicketError(
+            f"{system.title_plural} aren't fully set up on this server — please tell an admin."
+        )
 
-    ticket, existing_channel = await _claim_ticket(pool, guild, member, ticket_type)
+    ticket, existing_channel = await _claim_ticket(pool, guild, member, ticket_type, system)
     if ticket is None:
         return OpenResult(channel=existing_channel, created=False)
 
     if len(category.channels) >= CATEGORY_CHANNEL_LIMIT:
-        await storage.delete_ticket(pool, ticket["id"])
-        logger.warning("Ticket category is full in guild=%s", guild.id)
-        raise TicketError("Tickets are full right now — please let a staff member know.")
+        await storage.delete_ticket(pool, ticket["id"], system=system)
+        logger.warning("%s category is full in guild=%s", system.title, guild.id)
+        raise TicketError(
+            f"{system.title_plural} are full right now — please let a staff member know."
+        )
 
-    staff_role_ids = await storage.list_staff_roles(pool, guild.id)
+    staff_role_ids = await storage.list_staff_roles(pool, guild.id, system=system)
     roles = [role for role in (guild.get_role(rid) for rid in staff_role_ids) if role is not None]
     overwrites = {
         guild.default_role: disnake.PermissionOverwrite(view_channel=False),
@@ -258,14 +293,17 @@ async def open_ticket(
 
     try:
         channel = await guild.create_text_channel(
-            render.channel_name(ticket_type["name"], render.ticket_number(ticket)),
+            render.channel_name(ticket_type["name"], render.ticket_number(ticket), system=system),
             category=category,
             overwrites=overwrites,
-            topic=f"{ticket_type['name']} ticket #{render.ticket_number(ticket)} — opened by {member} ({member.id})",
-            reason=f"Ticket #{render.ticket_number(ticket)} opened by {member} ({member.id})",
+            topic=(
+                f"{ticket_type['name']} {system.noun} #{render.ticket_number(ticket)} — "
+                f"opened by {member} ({member.id})"
+            ),
+            reason=f"{system.title} #{render.ticket_number(ticket)} opened by {member} ({member.id})",
         )
     except disnake.HTTPException as exc:
-        await storage.delete_ticket(pool, ticket["id"])
+        await storage.delete_ticket(pool, ticket["id"], system=system)
         logger.exception("Couldn't create a ticket channel in guild=%s", guild.id)
         if isinstance(exc, disnake.Forbidden):
             raise TicketError(
@@ -275,9 +313,9 @@ async def open_ticket(
         raise TicketError("Discord wouldn't create the ticket channel — please try again.") from exc
 
     try:
-        await storage.attach_channel(pool, ticket["id"], channel.id)
-        banner = await load_media(guild.id, ticket_type.get("image"))
-        thumbnail = await load_media(guild.id, ticket_type.get("thumbnail"))
+        await storage.attach_channel(pool, ticket["id"], channel.id, system=system)
+        banner = await load_media(guild.id, ticket_type.get("image"), system=system)
+        thumbnail = await load_media(guild.id, ticket_type.get("thumbnail"), system=system)
         files = media_files(banner, thumbnail)
         kwargs = {"files": files} if files else {}
         await channel.send(
@@ -288,6 +326,7 @@ async def open_ticket(
                 staff_role_ids=[role.id for role in roles],
                 image_filename=banner[0],
                 thumbnail_filename=thumbnail[0],
+                system=system,
             ),
             allowed_mentions=disnake.AllowedMentions(
                 everyone=False, users=[member], roles=roles[: render.MAX_STAFF_ROLES]
@@ -298,7 +337,7 @@ async def open_ticket(
         logger.exception("Couldn't finish opening ticket id=%s in guild=%s", ticket["id"], guild.id)
         # Delete the row first: deleting the channel fires the channel-delete
         # listener, which would otherwise mark a failed ticket as closed.
-        await storage.delete_ticket(pool, ticket["id"])
+        await storage.delete_ticket(pool, ticket["id"], system=system)
         try:
             await channel.delete(reason="Ticket could not be opened")
         except disnake.HTTPException:
@@ -306,8 +345,8 @@ async def open_ticket(
         raise TicketError("I couldn't open the ticket — please try again.") from exc
 
     logger.info(
-        "Opened ticket id=%s type=%r for user=%s in guild=%s",
-        ticket["id"], ticket_type["name"], member.id, guild.id,
+        "Opened %s id=%s type=%r for user=%s in guild=%s",
+        system.noun, ticket["id"], ticket_type["name"], member.id, guild.id,
     )
     return OpenResult(channel=channel, created=True)
 
@@ -315,27 +354,32 @@ async def open_ticket(
 # --- close --------------------------------------------------------------------
 
 async def close_ticket(
-    pool: asyncpg.Pool, guild: disnake.Guild, ticket_id: int, closed_by: disnake.Member
+    pool: asyncpg.Pool,
+    guild: disnake.Guild,
+    ticket_id: int,
+    closed_by: disnake.Member,
+    *,
+    system: TicketSystem = TICKETS,
 ) -> None:
     """Save the transcript to the log channel, then delete the ticket channel.
 
     The channel is only deleted after the transcript is posted. If that fails
     the ticket is put back to open and nothing is lost.
     """
-    ticket = await storage.get_ticket(pool, ticket_id)
+    ticket = await storage.get_ticket(pool, ticket_id, system=system)
     if ticket is None or ticket["guild_id"] != guild.id:
         raise TicketError("That ticket no longer exists.")
     if ticket["closed_at"] is not None:
         raise TicketError("This ticket is already closed.")
-    config = await storage.get_config(pool, guild.id)
+    config = await storage.get_config(pool, guild.id, system=system)
     log_channel = guild.get_channel(config["log_channel_id"]) if config and config.get("log_channel_id") else None
     if log_channel is None:
         raise TicketError(
-            "There's no ticket log channel to save the transcript to, so I haven't closed "
-            "this. An admin needs to run `/ticket setup`."
+            f"There's no {system.noun} log channel to save the transcript to, so I haven't "
+            f"closed this. An admin needs to run {system.cmd('setup')}."
         )
 
-    claimed = await storage.claim_close(pool, ticket_id, closed_by.id)
+    claimed = await storage.claim_close(pool, ticket_id, closed_by.id, system=system)
     if claimed is None:
         raise TicketError("This ticket is already being closed.")
 
@@ -349,26 +393,39 @@ async def close_ticket(
         truncated = len(messages) > TRANSCRIPT_MAX_MESSAGES
         messages = messages[:TRANSCRIPT_MAX_MESSAGES]
         text = render.format_transcript(
-            claimed, messages, closed_by=f"{closed_by} ({closed_by.id})", truncated=truncated
+            claimed,
+            messages,
+            closed_by=f"{closed_by} ({closed_by.id})",
+            truncated=truncated,
+            system=system,
         )
         await log_channel.send(
-            embed=render.log_embed(claimed, closed_by_id=closed_by.id, message_count=len(messages)),
-            file=disnake.File(io.BytesIO(text.encode("utf-8")), filename=f"ticket-{render.ticket_number(claimed)}.txt"),
+            embed=render.log_embed(
+                claimed, closed_by_id=closed_by.id, message_count=len(messages), system=system
+            ),
+            file=disnake.File(
+                io.BytesIO(text.encode("utf-8")),
+                filename=f"{system.channel_prefix}-{render.ticket_number(claimed)}.txt",
+            ),
             allowed_mentions=NO_PINGS,
         )
     except Exception as exc:  # noqa: BLE001 — any failure here must leave the ticket open
-        await storage.reopen(pool, ticket_id)
+        await storage.reopen(pool, ticket_id, system=system)
         logger.exception("Couldn't save the transcript for ticket id=%s", ticket_id)
         raise TicketError(
             f"I couldn't save the transcript to {log_channel.mention}, so the ticket is still open. "
             "Check my permissions there and try again."
         ) from exc
 
-    logger.info("Closed ticket id=%s in guild=%s by user=%s", ticket_id, guild.id, closed_by.id)
+    logger.info(
+        "Closed %s id=%s in guild=%s by user=%s", system.noun, ticket_id, guild.id, closed_by.id
+    )
     if channel is None:
         return
     try:
-        await channel.delete(reason=f"Ticket #{render.ticket_number(claimed)} closed by {closed_by} ({closed_by.id})")
+        await channel.delete(
+            reason=f"{system.title} #{render.ticket_number(claimed)} closed by {closed_by} ({closed_by.id})"
+        )
     except disnake.NotFound:
         pass
     except disnake.HTTPException as exc:

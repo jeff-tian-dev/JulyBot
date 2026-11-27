@@ -12,8 +12,17 @@ from discord_bot.commands import setup_commands
 from discord_bot.commands import ticket_commands as tc
 from modules.tickets import images, render, service, storage
 from modules.tickets.render import TicketError
+from modules.tickets.systems import TICKETS
 
 GUILD_ID = 7
+
+
+@pytest.fixture(autouse=True)
+def _no_info_buttons():
+    """These tests predate info buttons: by default a server has none. Tests about
+    info buttons patch storage.list_buttons themselves, inside this patch."""
+    with patch.object(storage, "list_buttons", AsyncMock(return_value=[])):
+        yield
 
 
 def _interaction(custom_id: str | None = None) -> MagicMock:
@@ -90,7 +99,7 @@ async def test_listener_routes_by_the_clicked_buttons_id() -> None:
     handler = AsyncMock()
     with patch.dict(tc.BUTTON_HANDLERS, {"close": handler}):
         await _cog().on_button_click(inter)
-    handler.assert_awaited_once_with(inter, 11)
+    handler.assert_awaited_once_with(inter, 11, system=TICKETS)
 
 
 @pytest.mark.asyncio
@@ -115,7 +124,7 @@ async def test_open_defers_then_links_the_new_ticket() -> None:
 
     # Private "thinking" reply first: creating a channel can take over 3s.
     inter.response.defer.assert_awaited_once_with(with_message=True, ephemeral=True)
-    open_ticket.assert_awaited_once_with("pool", inter.guild, inter.author, 3)
+    open_ticket.assert_awaited_once_with("pool", inter.guild, inter.author, 3, system=TICKETS)
     assert _edited_text(inter) == "Your ticket is open: <#5000>"
 
 
@@ -199,7 +208,7 @@ async def test_confirm_closes_and_reports_a_failure() -> None:
         service, "close_ticket", AsyncMock()
     ) as close_ticket:
         await tc.on_confirm(inter, 11)
-    close_ticket.assert_awaited_once_with("pool", inter.guild, 11, inter.author)
+    close_ticket.assert_awaited_once_with("pool", inter.guild, 11, inter.author, system=TICKETS)
     # The confirm button is removed so it can't be pressed twice.
     assert inter.response.edit_message.await_args.kwargs["components"] == []
     inter.edit_original_response.assert_not_awaited()
@@ -218,7 +227,7 @@ async def test_a_ticket_channel_deleted_by_hand_closes_its_ticket() -> None:
     channel.id = 5000
     with patch.object(storage, "close_by_channel", AsyncMock(return_value=_ticket())) as close:
         await _cog().on_guild_channel_delete(channel)
-    close.assert_awaited_once_with("pool", 5000)
+    close.assert_awaited_once_with("pool", 5000, system=TICKETS)
 
 
 # --- /ticket setup ------------------------------------------------------------
@@ -257,7 +266,7 @@ async def test_setup_saves_the_three_places_for_this_server() -> None:
         await cog.setup_cmd.callback(cog, inter, channel=channel, category=category, log_channel=log)
 
     assert save.await_args.args == ("pool", GUILD_ID)
-    assert save.await_args.kwargs == {"panel_channel_id": 10, "category_id": 20, "log_channel_id": 30}
+    assert save.await_args.kwargs == {"panel_channel_id": 10, "category_id": 20, "log_channel_id": 30, "system": TICKETS}
     text = _sent_text(inter)
     assert "/ticket type add" in text and "Everyone can see" not in text
 
@@ -308,12 +317,12 @@ async def test_apply_image_saves_replaces_removes_or_keeps() -> None:
     ) as delete:
         # A new upload with a different extension replaces the old file.
         assert await tc.apply_image(GUILD_ID, "type-3", "type-3.jpg", _attachment(), False) == "type-3.png"
-        save.assert_awaited_once_with(GUILD_ID, "type-3", ".png", b"png")
-        delete.assert_awaited_once_with(GUILD_ID, "type-3.jpg")
+        save.assert_awaited_once_with(GUILD_ID, "type-3", ".png", b"png", system=TICKETS)
+        delete.assert_awaited_once_with(GUILD_ID, "type-3.jpg", system=TICKETS)
 
         delete.reset_mock()
         assert await tc.apply_image(GUILD_ID, "type-3", "type-3.png", None, True) is None
-        delete.assert_awaited_once_with(GUILD_ID, "type-3.png")
+        delete.assert_awaited_once_with(GUILD_ID, "type-3.png", system=TICKETS)
 
         delete.reset_mock()
         assert await tc.apply_image(GUILD_ID, "type-3", "type-3.png", None, False) == "type-3.png"
@@ -359,8 +368,9 @@ async def test_panel_opens_a_pre_filled_form_then_saves_and_publishes() -> None:
     submit.response.defer.assert_awaited_once_with(ephemeral=True)
     assert save.await_args.kwargs == {
         "title": "Open a ticket", "body": "- one\n- two", "image": None, "thumbnail": None,
+        "system": TICKETS,
     }
-    publish.assert_awaited_once_with("pool", submit.guild)
+    publish.assert_awaited_once_with("pool", submit.guild, system=TICKETS)
     assert "https://discord.com/x" in _edited_text(submit)
 
 
@@ -474,11 +484,12 @@ async def test_type_add_creates_the_type_updates_the_panel_and_previews_it() -> 
 
     assert create.await_args.kwargs == {
         "name": "Support", "emoji": "🎫", "title": "Hi", "body": "Tell us", "created_by": 555,
+        "system": TICKETS,
     }
     # The banner file is named after the new type's id, so it is saved second.
-    save.assert_awaited_once_with(GUILD_ID, "type-3", ".png", b"png")
+    save.assert_awaited_once_with(GUILD_ID, "type-3", ".png", b"png", system=TICKETS)
     assert update.await_args.kwargs["image"] == "type-3.png"
-    refresh.assert_awaited_once_with("pool", submit.guild)
+    refresh.assert_awaited_once_with("pool", submit.guild, system=TICKETS)
     assert "Added **Support**" in _edited_text(submit)
     preview = submit.followup.send.await_args.kwargs
     assert preview["ephemeral"] is True
@@ -529,6 +540,7 @@ async def test_type_edit_keeps_what_was_not_changed() -> None:
     assert update.await_args.kwargs == {
         "name": "Support", "emoji": "🎫", "title": "Hello", "body": "New text", "image": "type-3.png",
         "thumbnail": None,
+        "system": TICKETS,
     }
     delete.assert_not_awaited()
 
@@ -556,7 +568,7 @@ async def test_type_edit_can_rename_and_strip_the_emoji_and_banner() -> None:
     assert update.await_args.kwargs["name"] == "Help"
     assert update.await_args.kwargs["emoji"] is None
     assert update.await_args.kwargs["image"] is None
-    delete.assert_awaited_once_with(GUILD_ID, "type-3.png")
+    delete.assert_awaited_once_with(GUILD_ID, "type-3.png", system=TICKETS)
 
 
 @pytest.mark.asyncio
@@ -583,8 +595,8 @@ async def test_type_remove_takes_the_button_off_and_deletes_the_banner() -> None
     ) as refresh:
         await cog.type_remove.callback(cog, inter, name="Support")
 
-    remove.assert_awaited_once_with("pool", GUILD_ID, 3)
-    delete.assert_any_await(GUILD_ID, "type-3.png")
+    remove.assert_awaited_once_with("pool", GUILD_ID, 3, system=TICKETS)
+    delete.assert_any_await(GUILD_ID, "type-3.png", system=TICKETS)
     refresh.assert_awaited_once()
     assert "already open stay" in _edited_text(inter)
 
@@ -646,7 +658,7 @@ async def test_role_add_saves_and_says_open_tickets_are_not_changed() -> None:
     ) as add:
         await cog.role_add.callback(cog, inter, role=_role(mentionable=False))
 
-    add.assert_awaited_once_with("pool", GUILD_ID, 900, 555)
+    add.assert_awaited_once_with("pool", GUILD_ID, 900, 555, system=TICKETS)
     text = _sent_text(inter)
     assert "already open aren't changed" in text
     assert "isn't mentionable" in text  # the ping wouldn't notify anyone
@@ -671,7 +683,7 @@ async def test_role_remove_and_list() -> None:
     cog = _cog()
     with patch.object(storage, "remove_staff_role", AsyncMock(return_value=True)) as remove:
         await cog.role_remove.callback(cog, inter, role=_role())
-    remove.assert_awaited_once_with("pool", GUILD_ID, 900)
+    remove.assert_awaited_once_with("pool", GUILD_ID, 900, system=TICKETS)
     assert "no longer ticket staff" in _sent_text(inter)
 
     inter = _interaction()
@@ -779,7 +791,7 @@ async def test_panel_saves_a_thumbnail_next_to_the_banner() -> None:
     ):
         await modal.callback(submit)
 
-    save.assert_awaited_once_with(GUILD_ID, "panel-thumb", ".png", b"png")
+    save.assert_awaited_once_with(GUILD_ID, "panel-thumb", ".png", b"png", system=TICKETS)
     assert store.await_args.kwargs["image"] == "panel.png"  # the banner is kept
     assert store.await_args.kwargs["thumbnail"] == "panel-thumb.png"
 
@@ -820,7 +832,7 @@ async def test_type_edit_can_remove_a_thumbnail_and_keep_the_banner() -> None:
 
     assert update.await_args.kwargs["image"] == "type-3.png"
     assert update.await_args.kwargs["thumbnail"] is None
-    delete.assert_awaited_once_with(GUILD_ID, "type-3-thumb.png")
+    delete.assert_awaited_once_with(GUILD_ID, "type-3-thumb.png", system=TICKETS)
 
 
 @pytest.mark.asyncio
@@ -842,7 +854,7 @@ async def test_type_add_saves_a_thumbnail_named_after_the_type() -> None:
     ):
         await modal.callback(submit)
 
-    save.assert_awaited_once_with(GUILD_ID, "type-3-thumb", ".png", b"png")
+    save.assert_awaited_once_with(GUILD_ID, "type-3-thumb", ".png", b"png", system=TICKETS)
     assert update.await_args.kwargs["image"] is None
     assert update.await_args.kwargs["thumbnail"] == "type-3-thumb.png"
 
@@ -858,8 +870,8 @@ async def test_type_remove_deletes_the_thumbnail_too() -> None:
         service, "refresh_panel", AsyncMock(return_value=None)
     ):
         await cog.type_remove.callback(cog, inter, name="Support")
-    delete.assert_any_await(GUILD_ID, "type-3.png")
-    delete.assert_any_await(GUILD_ID, "type-3-thumb.png")
+    delete.assert_any_await(GUILD_ID, "type-3.png", system=TICKETS)
+    delete.assert_any_await(GUILD_ID, "type-3-thumb.png", system=TICKETS)
 
 
 # --- custom emojis in the form text -------------------------------------------

@@ -18,13 +18,18 @@ from datetime import datetime, timezone
 
 import disnake
 
+from modules.tickets.systems import TICKETS, TicketSystem
+
 TICKET_COLOUR = 0xEC4899  # the same pink as /post and /postbase
 LOG_COLOUR = 0x5865F2
 
-CUSTOM_ID_PREFIX = "ticket"
+# The original system's prefix; every system has its own (systems.py).
+CUSTOM_ID_PREFIX = TICKETS.custom_id_prefix
 ACTION_OPEN = "open"
 ACTION_CLOSE = "close"
 ACTION_CONFIRM = "confirm"
+# An info button on the panel: replies privately with its message, opens nothing.
+ACTION_INFO = "info"
 
 # The type name is the button label, which Discord caps at 80 characters.
 MAX_NAME_LENGTH = 80
@@ -38,8 +43,10 @@ MAX_STAFF_ROLES = 20
 MAX_EMOJI_LENGTH = 64
 # Discord allows 25 buttons on a message, five per row.
 MAX_TICKET_TYPES = 25
+# Ticket types and info buttons share the panel, so they share that cap.
+MAX_PANEL_BUTTONS = MAX_TICKET_TYPES
 BUTTONS_PER_ROW = 5
-# Channel names are ticket-<first letters of the type>-<number>.
+# Channel names are <system prefix>-<first letters of the type>-<number>.
 TYPE_PREFIX_LENGTH = 3
 # Discord's embed description limit is 4096; the transcript preview stays short.
 TRANSCRIPT_TIME_FORMAT = "%Y-%m-%d %H:%M:%S UTC"
@@ -66,10 +73,11 @@ class TicketError(Exception):
 
 # --- validation ---------------------------------------------------------------
 
-def validate_name(name: str | None) -> str:
+def validate_name(name: str | None, what: str = "The ticket type's name") -> str:
+    """A button label: whitespace collapsed, non-empty, within Discord's 80 characters."""
     cleaned = " ".join((name or "").split())
     if not cleaned:
-        raise TicketError("The ticket type's name can't be empty.")
+        raise TicketError(f"{what} can't be empty.")
     if len(cleaned) > MAX_NAME_LENGTH:
         raise TicketError(f"That name is too long (limit {MAX_NAME_LENGTH} characters).")
     return cleaned
@@ -187,14 +195,17 @@ def validate_content(title: str | None, body: str | None) -> tuple[str | None, s
 
 # --- custom ids ---------------------------------------------------------------
 
-def custom_id(action: str, target_id: int) -> str:
-    return f"{CUSTOM_ID_PREFIX}:{action}:{target_id}"
+def custom_id(action: str, target_id: int, *, system: TicketSystem = TICKETS) -> str:
+    return f"{system.custom_id_prefix}:{action}:{target_id}"
 
 
-def parse_custom_id(value: str | None) -> tuple[str, int] | None:
-    """(action, id) for one of the ticket buttons, or None if it isn't ours."""
+def parse_custom_id(value: str | None, *, system: TicketSystem = TICKETS) -> tuple[str, int] | None:
+    """(action, id) for one of this system's buttons, or None if it isn't ours.
+
+    Prefixes are compared whole, so `eventticket:` never matches `ticket`.
+    """
     parts = (value or "").split(":")
-    if len(parts) != 3 or parts[0] != CUSTOM_ID_PREFIX:
+    if len(parts) != 3 or parts[0] != system.custom_id_prefix:
         return None
     try:
         return parts[1], int(parts[2])
@@ -244,12 +255,21 @@ def _container(children: list) -> disnake.ui.Container:
     return disnake.ui.Container(*children, accent_colour=disnake.Colour(TICKET_COLOUR))
 
 
-def type_button(ticket_type: dict) -> disnake.ui.Button:
+def type_button(ticket_type: dict, *, system: TicketSystem = TICKETS) -> disnake.ui.Button:
     return disnake.ui.Button(
         label=ticket_type["name"],
         emoji=ticket_type.get("emoji") or None,
         style=disnake.ButtonStyle.secondary,
-        custom_id=custom_id(ACTION_OPEN, ticket_type["id"]),
+        custom_id=custom_id(ACTION_OPEN, ticket_type["id"], system=system),
+    )
+
+
+def info_button(button: dict, *, system: TicketSystem = TICKETS) -> disnake.ui.Button:
+    return disnake.ui.Button(
+        label=button["label"],
+        emoji=button.get("emoji") or None,
+        style=disnake.ButtonStyle.secondary,
+        custom_id=custom_id(ACTION_INFO, button["id"], system=system),
     )
 
 
@@ -259,15 +279,24 @@ def build_panel_components(
     *,
     image_filename: str | None,
     thumbnail_filename: str | None = None,
+    info_buttons: list[dict] = (),
+    system: TicketSystem = TICKETS,
 ) -> list[disnake.ui.Container]:
-    """The panel: the admin's message, then one button per ticket type."""
+    """The panel: the admin's message, one button per ticket type, then the info buttons."""
     children = _content_children(
         config.get("panel_title"), config.get("panel_body"), image_filename, thumbnail_filename
     )
-    buttons = [type_button(t) for t in types[:MAX_TICKET_TYPES]]
+    buttons = [type_button(t, system=system) for t in types]
+    buttons += [info_button(b, system=system) for b in info_buttons]
+    buttons = buttons[:MAX_PANEL_BUTTONS]
     for start in range(0, len(buttons), BUTTONS_PER_ROW):
         children.append(disnake.ui.ActionRow(*buttons[start : start + BUTTONS_PER_ROW]))
     return [_container(children)]
+
+
+def build_info_components(button: dict) -> list[disnake.ui.Container]:
+    """What an info button shows the person who pressed it (sent ephemerally)."""
+    return [_container(_content_children(button.get("title"), button.get("body"), None))]
 
 
 def mention_line(opener_id: int, staff_role_ids: list[int]) -> str:
@@ -287,6 +316,7 @@ def build_ticket_components(
     image_filename: str | None,
     thumbnail_filename: str | None = None,
     preview: bool = False,
+    system: TicketSystem = TICKETS,
 ) -> list:
     """The message at the top of a ticket: the type's content and a Close button.
 
@@ -304,7 +334,7 @@ def build_ticket_components(
                 label="Close ticket",
                 emoji="🔒",
                 style=disnake.ButtonStyle.danger,
-                custom_id=custom_id(ACTION_CLOSE, ticket_id),
+                custom_id=custom_id(ACTION_CLOSE, ticket_id, system=system),
                 disabled=preview,
             )
         )
@@ -315,12 +345,12 @@ def build_ticket_components(
     return components
 
 
-def confirm_close_row(ticket_id: int) -> disnake.ui.ActionRow:
+def confirm_close_row(ticket_id: int, *, system: TicketSystem = TICKETS) -> disnake.ui.ActionRow:
     return disnake.ui.ActionRow(
         disnake.ui.Button(
             label="Close and delete",
             style=disnake.ButtonStyle.danger,
-            custom_id=custom_id(ACTION_CONFIRM, ticket_id),
+            custom_id=custom_id(ACTION_CONFIRM, ticket_id, system=system),
         )
     )
 
@@ -332,14 +362,15 @@ def ticket_number(ticket: dict) -> int:
     return ticket.get("number") or ticket["id"]
 
 
-def channel_name(type_name: str, number: int) -> str:
-    """`ticket-<first 3 letters of the type>-<number>`, e.g. `ticket-sup-1000`.
+def channel_name(type_name: str, number: int, *, system: TicketSystem = TICKETS) -> str:
+    """`<prefix>-<first 3 letters of the type>-<number>`, e.g. `ticket-sup-1000`
+    (or `event-sup-1000` for event tickets).
 
     Only three letters of the type, and never the member's name, so a Community
     server's channel-name word filter has almost nothing to object to.
     """
     prefix = _NOT_SLUG.sub("", (type_name or "").lower())[:TYPE_PREFIX_LENGTH]
-    return "-".join(p for p in ("ticket", prefix, str(number)) if p)
+    return "-".join(p for p in (system.channel_prefix, prefix, str(number)) if p)
 
 
 # --- transcript + log ---------------------------------------------------------
@@ -356,14 +387,16 @@ def _stamp(dt: datetime | None) -> str:
     return value.strftime(TRANSCRIPT_TIME_FORMAT) if value else "unknown"
 
 
-def format_transcript(ticket: dict, messages: list, *, closed_by: str, truncated: bool = False) -> str:
+def format_transcript(
+    ticket: dict, messages: list, *, closed_by: str, truncated: bool = False, system: TicketSystem = TICKETS
+) -> str:
     """A plain-text record of a ticket, oldest message first.
 
     Text only: files posted in the ticket are deleted with the channel, so the
     transcript names them rather than linking URLs that are about to die.
     """
     lines = [
-        f"Ticket #{ticket_number(ticket)} — {ticket['type_name']}",
+        f"{system.title} #{ticket_number(ticket)} — {ticket['type_name']}",
         f"Opened by: {ticket['opener_id']}",
         f"Opened at: {_stamp(ticket.get('opened_at'))}",
         f"Closed by: {closed_by}",
@@ -391,10 +424,12 @@ def format_transcript(ticket: dict, messages: list, *, closed_by: str, truncated
     return "\n".join(lines) + "\n"
 
 
-def log_embed(ticket: dict, *, closed_by_id: int, message_count: int) -> disnake.Embed:
+def log_embed(
+    ticket: dict, *, closed_by_id: int, message_count: int, system: TicketSystem = TICKETS
+) -> disnake.Embed:
     """The summary posted with the transcript in the log channel."""
     embed = disnake.Embed(
-        title=f"Ticket closed — {ticket['type_name']}",
+        title=f"{system.title} closed — {ticket['type_name']}",
         colour=LOG_COLOUR,
     )
     embed.add_field(name="Opened by", value=f"<@{ticket['opener_id']}> (`{ticket['opener_id']}`)")
@@ -403,5 +438,5 @@ def log_embed(ticket: dict, *, closed_by_id: int, message_count: int) -> disnake
     opened = _utc(ticket.get("opened_at"))
     if opened:
         embed.add_field(name="Opened", value=f"<t:{int(opened.timestamp())}:f>")
-    embed.set_footer(text=f"Ticket #{ticket_number(ticket)}")
+    embed.set_footer(text=f"{system.title} #{ticket_number(ticket)}")
     return embed

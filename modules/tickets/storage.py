@@ -1,4 +1,7 @@
-"""Ticket storage: raw asyncpg reads/writes on the four ticket tables.
+"""Ticket storage: raw asyncpg reads/writes on a ticket system's tables.
+
+Every function takes `system` (default TICKETS); its table names come from
+modules/tickets/systems.py constants, never from input.
 
 Pool-first and Discord-free, so it stays testable with a mocked pool. See the
 table comments in database/models.py for why each table is shaped the way it is.
@@ -13,6 +16,8 @@ import logging
 
 import asyncpg
 
+from modules.tickets.systems import TICKETS, TicketSystem
+
 logger = logging.getLogger(__name__)
 
 # A server's first ticket is #1000, then 1001, 1002, ...
@@ -23,16 +28,20 @@ class DuplicateTypeError(ValueError):
     """A live ticket type in this server already has that name."""
 
 
+class DuplicateButtonError(ValueError):
+    """An info button in this server already has that label."""
+
+
 def _dict(row) -> dict | None:
     return dict(row) if row is not None else None
 
 
 # --- config -------------------------------------------------------------------
 
-async def get_config(pool: asyncpg.Pool, guild_id: int) -> dict | None:
+async def get_config(pool: asyncpg.Pool, guild_id: int, *, system: TicketSystem = TICKETS) -> dict | None:
     """A server's ticket settings, or None if /ticket setup was never run."""
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM ticket_config WHERE guild_id = $1;", guild_id)
+        row = await conn.fetchrow(f"SELECT * FROM {system.config_table} WHERE guild_id = $1;", guild_id)
     return _dict(row)
 
 
@@ -43,6 +52,7 @@ async def set_locations(
     panel_channel_id: int,
     category_id: int,
     log_channel_id: int,
+    system: TicketSystem = TICKETS,
 ) -> dict:
     """Save the panel channel, tickets category and log channel.
 
@@ -51,13 +61,13 @@ async def set_locations(
     """
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
-            INSERT INTO ticket_config (guild_id, panel_channel_id, category_id, log_channel_id, updated_at)
+            f"""
+            INSERT INTO {system.config_table} (guild_id, panel_channel_id, category_id, log_channel_id, updated_at)
             VALUES ($1, $2, $3, $4, NOW())
             ON CONFLICT (guild_id) DO UPDATE
                 SET panel_message_id = CASE
-                        WHEN ticket_config.panel_channel_id IS DISTINCT FROM EXCLUDED.panel_channel_id
-                        THEN NULL ELSE ticket_config.panel_message_id END,
+                        WHEN {system.config_table}.panel_channel_id IS DISTINCT FROM EXCLUDED.panel_channel_id
+                        THEN NULL ELSE {system.config_table}.panel_message_id END,
                     panel_channel_id = EXCLUDED.panel_channel_id,
                     category_id = EXCLUDED.category_id,
                     log_channel_id = EXCLUDED.log_channel_id,
@@ -84,12 +94,13 @@ async def set_panel_content(
     body: str | None,
     image: str | None,
     thumbnail: str | None,
+    system: TicketSystem = TICKETS,
 ) -> None:
     """Overwrite what the panel says. Every value is the final one."""
     async with pool.acquire() as conn:
         await conn.execute(
-            """
-            UPDATE ticket_config
+            f"""
+            UPDATE {system.config_table}
             SET panel_title = $2, panel_body = $3, panel_image = $4, panel_thumbnail = $5,
                 updated_at = NOW()
             WHERE guild_id = $1;
@@ -102,10 +113,10 @@ async def set_panel_content(
         )
 
 
-async def set_panel_message(pool: asyncpg.Pool, guild_id: int, message_id: int | None) -> None:
+async def set_panel_message(pool: asyncpg.Pool, guild_id: int, message_id: int | None, *, system: TicketSystem = TICKETS) -> None:
     async with pool.acquire() as conn:
         await conn.execute(
-            "UPDATE ticket_config SET panel_message_id = $2, updated_at = NOW() WHERE guild_id = $1;",
+            f"UPDATE {system.config_table} SET panel_message_id = $2, updated_at = NOW() WHERE guild_id = $1;",
             guild_id,
             message_id,
         )
@@ -113,29 +124,29 @@ async def set_panel_message(pool: asyncpg.Pool, guild_id: int, message_id: int |
 
 # --- ticket types -------------------------------------------------------------
 
-async def list_types(pool: asyncpg.Pool, guild_id: int) -> list[dict]:
+async def list_types(pool: asyncpg.Pool, guild_id: int, *, system: TicketSystem = TICKETS) -> list[dict]:
     """A server's live ticket types, oldest first (the panel's button order)."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT * FROM ticket_types WHERE guild_id = $1 AND removed_at IS NULL ORDER BY id;",
+            f"SELECT * FROM {system.types_table} WHERE guild_id = $1 AND removed_at IS NULL ORDER BY id;",
             guild_id,
         )
     return [dict(r) for r in rows]
 
 
-async def get_type(pool: asyncpg.Pool, type_id: int) -> dict | None:
+async def get_type(pool: asyncpg.Pool, type_id: int, *, system: TicketSystem = TICKETS) -> dict | None:
     """One ticket type by id, INCLUDING removed ones (check `removed_at`)."""
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM ticket_types WHERE id = $1;", type_id)
+        row = await conn.fetchrow(f"SELECT * FROM {system.types_table} WHERE id = $1;", type_id)
     return _dict(row)
 
 
-async def get_type_by_name(pool: asyncpg.Pool, guild_id: int, name: str) -> dict | None:
+async def get_type_by_name(pool: asyncpg.Pool, guild_id: int, name: str, *, system: TicketSystem = TICKETS) -> dict | None:
     """A live ticket type of this server by name, case-insensitively."""
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
-            SELECT * FROM ticket_types
+            f"""
+            SELECT * FROM {system.types_table}
             WHERE guild_id = $1 AND lower(name) = lower($2) AND removed_at IS NULL;
             """,
             guild_id,
@@ -153,13 +164,14 @@ async def create_type(
     title: str | None,
     body: str | None,
     created_by: int,
+    system: TicketSystem = TICKETS,
 ) -> dict:
     """Add a ticket type. Raises DuplicateTypeError if the name is taken."""
     async with pool.acquire() as conn:
         try:
             row = await conn.fetchrow(
-                """
-                INSERT INTO ticket_types (guild_id, name, emoji, title, body, created_by)
+                f"""
+                INSERT INTO {system.types_table} (guild_id, name, emoji, title, body, created_by)
                 VALUES ($1, $2, $3, $4, $5, $6)
                 RETURNING *;
                 """,
@@ -186,6 +198,7 @@ async def update_type(
     body: str | None,
     image: str | None,
     thumbnail: str | None,
+    system: TicketSystem = TICKETS,
 ) -> dict | None:
     """Overwrite a live ticket type. Every value is the final one.
 
@@ -194,8 +207,8 @@ async def update_type(
     async with pool.acquire() as conn:
         try:
             row = await conn.fetchrow(
-                """
-                UPDATE ticket_types
+                f"""
+                UPDATE {system.types_table}
                 SET name = $2, emoji = $3, title = $4, body = $5, image = $6, thumbnail = $7
                 WHERE id = $1 AND removed_at IS NULL
                 RETURNING *;
@@ -213,12 +226,12 @@ async def update_type(
     return _dict(row)
 
 
-async def remove_type(pool: asyncpg.Pool, guild_id: int, type_id: int) -> bool:
+async def remove_type(pool: asyncpg.Pool, guild_id: int, type_id: int, *, system: TicketSystem = TICKETS) -> bool:
     """Soft-delete a ticket type. True if it was live in this server."""
     async with pool.acquire() as conn:
         result = await conn.execute(
-            """
-            UPDATE ticket_types SET removed_at = NOW()
+            f"""
+            UPDATE {system.types_table} SET removed_at = NOW()
             WHERE id = $1 AND guild_id = $2 AND removed_at IS NULL;
             """,
             type_id,
@@ -232,12 +245,12 @@ async def remove_type(pool: asyncpg.Pool, guild_id: int, type_id: int) -> bool:
 
 # --- staff roles --------------------------------------------------------------
 
-async def add_staff_role(pool: asyncpg.Pool, guild_id: int, role_id: int, added_by: int | None) -> bool:
+async def add_staff_role(pool: asyncpg.Pool, guild_id: int, role_id: int, added_by: int | None, *, system: TicketSystem = TICKETS) -> bool:
     """True if added, False if it was already a staff role."""
     async with pool.acquire() as conn:
         result = await conn.execute(
-            """
-            INSERT INTO ticket_staff_roles (guild_id, role_id, added_by)
+            f"""
+            INSERT INTO {system.staff_table} (guild_id, role_id, added_by)
             VALUES ($1, $2, $3)
             ON CONFLICT (guild_id, role_id) DO NOTHING;
             """,
@@ -248,19 +261,19 @@ async def add_staff_role(pool: asyncpg.Pool, guild_id: int, role_id: int, added_
     return result.endswith(" 1")
 
 
-async def remove_staff_role(pool: asyncpg.Pool, guild_id: int, role_id: int) -> bool:
+async def remove_staff_role(pool: asyncpg.Pool, guild_id: int, role_id: int, *, system: TicketSystem = TICKETS) -> bool:
     async with pool.acquire() as conn:
         result = await conn.execute(
-            "DELETE FROM ticket_staff_roles WHERE guild_id = $1 AND role_id = $2;", guild_id, role_id
+            f"DELETE FROM {system.staff_table} WHERE guild_id = $1 AND role_id = $2;", guild_id, role_id
         )
     return result.endswith(" 1")
 
 
-async def list_staff_roles(pool: asyncpg.Pool, guild_id: int) -> list[int]:
+async def list_staff_roles(pool: asyncpg.Pool, guild_id: int, *, system: TicketSystem = TICKETS) -> list[int]:
     """A server's ticket staff role ids, oldest first."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT role_id FROM ticket_staff_roles WHERE guild_id = $1 ORDER BY added_at, role_id;",
+            f"SELECT role_id FROM {system.staff_table} WHERE guild_id = $1 ORDER BY added_at, role_id;",
             guild_id,
         )
     return [r["role_id"] for r in rows]
@@ -269,7 +282,8 @@ async def list_staff_roles(pool: asyncpg.Pool, guild_id: int) -> list[int]:
 # --- tickets ------------------------------------------------------------------
 
 async def create_ticket(
-    pool: asyncpg.Pool, guild_id: int, *, type_id: int, type_name: str, opener_id: int
+    pool: asyncpg.Pool, guild_id: int, *, type_id: int, type_name: str, opener_id: int,
+    system: TicketSystem = TICKETS,
 ) -> dict | None:
     """Claim a new open ticket, or None if this member already has one of this type.
 
@@ -283,14 +297,14 @@ async def create_ticket(
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(
-                "SELECT 1 FROM ticket_config WHERE guild_id = $1 FOR UPDATE;", guild_id
+                f"SELECT 1 FROM {system.config_table} WHERE guild_id = $1 FOR UPDATE;", guild_id
             )
             row = await conn.fetchrow(
-                """
-                INSERT INTO tickets (guild_id, type_id, type_name, opener_id, number)
+                f"""
+                INSERT INTO {system.tickets_table} (guild_id, type_id, type_name, opener_id, number)
                 VALUES (
                     $1, $2, $3, $4,
-                    (SELECT COALESCE(MAX(number) + 1, $5) FROM tickets WHERE guild_id = $1)
+                    (SELECT COALESCE(MAX(number) + 1, $5) FROM {system.tickets_table} WHERE guild_id = $1)
                 )
                 ON CONFLICT (guild_id, opener_id, type_id) WHERE closed_at IS NULL DO NOTHING
                 RETURNING *;
@@ -305,12 +319,14 @@ async def create_ticket(
 
 
 async def get_open_ticket(
-    pool: asyncpg.Pool, guild_id: int, opener_id: int, type_id: int
+    pool: asyncpg.Pool, guild_id: int, opener_id: int, type_id: int,
+    *,
+    system: TicketSystem = TICKETS,
 ) -> dict | None:
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
-            SELECT * FROM tickets
+            f"""
+            SELECT * FROM {system.tickets_table}
             WHERE guild_id = $1 AND opener_id = $2 AND type_id = $3 AND closed_at IS NULL;
             """,
             guild_id,
@@ -320,24 +336,24 @@ async def get_open_ticket(
     return _dict(row)
 
 
-async def get_ticket(pool: asyncpg.Pool, ticket_id: int) -> dict | None:
+async def get_ticket(pool: asyncpg.Pool, ticket_id: int, *, system: TicketSystem = TICKETS) -> dict | None:
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM tickets WHERE id = $1;", ticket_id)
+        row = await conn.fetchrow(f"SELECT * FROM {system.tickets_table} WHERE id = $1;", ticket_id)
     return _dict(row)
 
 
-async def attach_channel(pool: asyncpg.Pool, ticket_id: int, channel_id: int) -> None:
+async def attach_channel(pool: asyncpg.Pool, ticket_id: int, channel_id: int, *, system: TicketSystem = TICKETS) -> None:
     async with pool.acquire() as conn:
-        await conn.execute("UPDATE tickets SET channel_id = $2 WHERE id = $1;", ticket_id, channel_id)
+        await conn.execute(f"UPDATE {system.tickets_table} SET channel_id = $2 WHERE id = $1;", ticket_id, channel_id)
 
 
-async def delete_ticket(pool: asyncpg.Pool, ticket_id: int) -> None:
+async def delete_ticket(pool: asyncpg.Pool, ticket_id: int, *, system: TicketSystem = TICKETS) -> None:
     """Roll back a ticket whose channel could never be created."""
     async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM tickets WHERE id = $1;", ticket_id)
+        await conn.execute(f"DELETE FROM {system.tickets_table} WHERE id = $1;", ticket_id)
 
 
-async def claim_close(pool: asyncpg.Pool, ticket_id: int, closed_by: int | None) -> dict | None:
+async def claim_close(pool: asyncpg.Pool, ticket_id: int, closed_by: int | None, *, system: TicketSystem = TICKETS) -> dict | None:
     """Mark a ticket closed. Returns the row only for the caller that closed it.
 
     One atomic UPDATE, so two people pressing Close at once can't both go on to
@@ -345,8 +361,8 @@ async def claim_close(pool: asyncpg.Pool, ticket_id: int, closed_by: int | None)
     """
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
-            UPDATE tickets SET closed_at = NOW(), closed_by = $2
+            f"""
+            UPDATE {system.tickets_table} SET closed_at = NOW(), closed_by = $2
             WHERE id = $1 AND closed_at IS NULL
             RETURNING *;
             """,
@@ -356,20 +372,20 @@ async def claim_close(pool: asyncpg.Pool, ticket_id: int, closed_by: int | None)
     return _dict(row)
 
 
-async def reopen(pool: asyncpg.Pool, ticket_id: int) -> None:
+async def reopen(pool: asyncpg.Pool, ticket_id: int, *, system: TicketSystem = TICKETS) -> None:
     """Undo claim_close when the transcript couldn't be saved."""
     async with pool.acquire() as conn:
         await conn.execute(
-            "UPDATE tickets SET closed_at = NULL, closed_by = NULL WHERE id = $1;", ticket_id
+            f"UPDATE {system.tickets_table} SET closed_at = NULL, closed_by = NULL WHERE id = $1;", ticket_id
         )
 
 
-async def close_by_channel(pool: asyncpg.Pool, channel_id: int) -> dict | None:
+async def close_by_channel(pool: asyncpg.Pool, channel_id: int, *, system: TicketSystem = TICKETS) -> dict | None:
     """Close the open ticket living in a channel that was just deleted, if any."""
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
-            UPDATE tickets SET closed_at = NOW()
+            f"""
+            UPDATE {system.tickets_table} SET closed_at = NOW()
             WHERE channel_id = $1 AND closed_at IS NULL
             RETURNING *;
             """,
@@ -378,8 +394,118 @@ async def close_by_channel(pool: asyncpg.Pool, channel_id: int) -> dict | None:
     return _dict(row)
 
 
-async def count_open(pool: asyncpg.Pool, guild_id: int) -> int:
+async def count_open(pool: asyncpg.Pool, guild_id: int, *, system: TicketSystem = TICKETS) -> int:
     async with pool.acquire() as conn:
         return await conn.fetchval(
-            "SELECT COUNT(*) FROM tickets WHERE guild_id = $1 AND closed_at IS NULL;", guild_id
+            f"SELECT COUNT(*) FROM {system.tickets_table} WHERE guild_id = $1 AND closed_at IS NULL;", guild_id
         )
+
+
+# --- info buttons -------------------------------------------------------------
+
+async def list_buttons(pool: asyncpg.Pool, guild_id: int, *, system: TicketSystem = TICKETS) -> list[dict]:
+    """A server's info buttons, oldest first (they follow the ticket types on the panel)."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT * FROM {system.buttons_table} WHERE guild_id = $1 ORDER BY id;", guild_id
+        )
+    return [dict(r) for r in rows]
+
+
+async def get_button(pool: asyncpg.Pool, button_id: int, *, system: TicketSystem = TICKETS) -> dict | None:
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(f"SELECT * FROM {system.buttons_table} WHERE id = $1;", button_id)
+    return _dict(row)
+
+
+async def get_button_by_label(
+    pool: asyncpg.Pool, guild_id: int, label: str, *, system: TicketSystem = TICKETS
+) -> dict | None:
+    """An info button of this server by label, case-insensitively."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT * FROM {system.buttons_table} WHERE guild_id = $1 AND lower(label) = lower($2);",
+            guild_id,
+            label,
+        )
+    return _dict(row)
+
+
+async def create_button(
+    pool: asyncpg.Pool,
+    guild_id: int,
+    *,
+    label: str,
+    emoji: str | None,
+    title: str | None,
+    body: str | None,
+    created_by: int,
+    system: TicketSystem = TICKETS,
+) -> dict:
+    """Add an info button. Raises DuplicateButtonError if the label is taken."""
+    async with pool.acquire() as conn:
+        try:
+            row = await conn.fetchrow(
+                f"""
+                INSERT INTO {system.buttons_table} (guild_id, label, emoji, title, body, created_by)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                RETURNING *;
+                """,
+                guild_id,
+                label,
+                emoji,
+                title,
+                body,
+                created_by,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise DuplicateButtonError(label) from exc
+    logger.info("Created %s info button id=%s %r in guild=%s", system.noun, row["id"], label, guild_id)
+    return dict(row)
+
+
+async def update_button(
+    pool: asyncpg.Pool,
+    button_id: int,
+    *,
+    label: str,
+    emoji: str | None,
+    title: str | None,
+    body: str | None,
+    system: TicketSystem = TICKETS,
+) -> dict | None:
+    """Overwrite an info button. Every value is the final one. None if it's gone.
+
+    Raises DuplicateButtonError if the new label belongs to another button.
+    """
+    async with pool.acquire() as conn:
+        try:
+            row = await conn.fetchrow(
+                f"""
+                UPDATE {system.buttons_table}
+                SET label = $2, emoji = $3, title = $4, body = $5
+                WHERE id = $1
+                RETURNING *;
+                """,
+                button_id,
+                label,
+                emoji,
+                title,
+                body,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise DuplicateButtonError(label) from exc
+    return _dict(row)
+
+
+async def remove_button(
+    pool: asyncpg.Pool, guild_id: int, button_id: int, *, system: TicketSystem = TICKETS
+) -> bool:
+    """Delete an info button. True if it existed in this server."""
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            f"DELETE FROM {system.buttons_table} WHERE id = $1 AND guild_id = $2;",
+            button_id,
+            guild_id,
+        )
+    return result.endswith(" 1")
