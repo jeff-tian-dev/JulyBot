@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from database import models
 from discord_bot.commands import event_ticket_commands as etc
 from discord_bot.commands import help_commands, setup_commands
 from discord_bot.commands import ticket_commands as tc
@@ -213,57 +212,6 @@ async def test_regular_storage_still_uses_the_regular_tables(name) -> None:
         assert _REGULAR_TABLE_RE.search(sql), sql
 
 
-# --- schema -------------------------------------------------------------------
-
-
-def _columns(ddl: str, table: str) -> set[str]:
-    body = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \((.*?)\n\);", ddl, re.S).group(1)
-    cols = set()
-    for line in body.split("\n"):
-        word = line.strip().split(" ", 1)[0]
-        if word and word.upper() != "PRIMARY":
-            cols.add(word)
-    return cols
-
-
-@pytest.mark.parametrize(
-    "regular_ddl, regular, event_ddl, event",
-    [
-        (models.CREATE_TICKET_CONFIG, "ticket_config", models.CREATE_EVENT_TICKET_CONFIG,
-         "event_ticket_config"),
-        (models.CREATE_TICKET_TYPES, "ticket_types", models.CREATE_EVENT_TICKET_TYPES,
-         "event_ticket_types"),
-        (models.CREATE_TICKET_STAFF_ROLES, "ticket_staff_roles",
-         models.CREATE_EVENT_TICKET_STAFF_ROLES, "event_ticket_staff_roles"),
-        (models.CREATE_TICKETS, "tickets", models.CREATE_EVENT_TICKETS, "event_tickets"),
-        (models.CREATE_TICKET_PANEL_BUTTONS, "ticket_panel_buttons",
-         models.CREATE_EVENT_TICKET_PANEL_BUTTONS, "event_ticket_panel_buttons"),
-    ],
-)
-def test_event_tables_have_the_same_columns_as_ticket_tables(
-    regular_ddl, regular, event_ddl, event
-) -> None:
-    # The shared storage code reads and writes the same columns on both. If this
-    # fails, a column was added to one ticket table and not its event twin.
-    assert _columns(event_ddl, event) == _columns(regular_ddl, regular)
-
-
-def test_event_tables_have_their_own_indexes_and_references() -> None:
-    ddl = models.CREATE_EVENT_TICKET_TYPES + models.CREATE_EVENT_TICKETS
-    assert "REFERENCES event_ticket_types(id)" in ddl
-    assert "idx_event_ticket_types_guild_name" in ddl
-    assert "idx_event_tickets_one_open" in ddl
-    assert "idx_event_tickets_guild_number" in ddl
-    assert not _REGULAR_TABLE_RE.search(ddl)
-
-
-def test_event_tables_are_dropped_before_their_parents() -> None:
-    order = list(models.ALL_TABLES)
-    assert order.index("event_tickets") < order.index("event_ticket_types")
-    for table in ("event_tickets", "event_ticket_staff_roles", "event_ticket_types", "event_ticket_config"):
-        assert table in order
-
-
 # --- images -------------------------------------------------------------------
 
 
@@ -434,10 +382,10 @@ def test_status_has_a_separate_event_tickets_field() -> None:
     guild.get_channel = MagicMock(return_value=None)
     guild.get_role = MagicMock(return_value=None)
     line = setup_commands.tickets_line(guild, None, EVENT_TICKETS)
-    assert line == "Not set up — `/eventticket setup`"
-    with patch.object(setup_commands, "_channel_line", MagicMock(return_value="x")), patch.object(
-        setup_commands, "_mode_line", MagicMock(return_value="x")
-    ), patch.object(setup_commands, "_role_line", MagicMock(return_value="x")):
+    assert line == "➖ not set up · `/eventticket setup`"
+    with patch.object(setup_commands, "_channel_status", MagicMock(return_value="x")), patch.object(
+        setup_commands, "_ping_status", MagicMock(return_value="x")
+    ):
         embed = setup_commands.build_status_embed(guild, {}, [], 0, None, None)
     names = [f.name for f in embed.fields]
     assert "Tickets" in names and "Event tickets" in names

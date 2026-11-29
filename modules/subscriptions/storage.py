@@ -19,7 +19,7 @@ out of the active list while leaving it fully readable.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 import asyncpg
 
@@ -34,6 +34,19 @@ from modules.subscriptions.stripe_api import TERMINAL_STATUSES
 # Links currently produce. It stays `succeeded` forever, so for those rows
 # access is bounded by ARCHIVING, not by the status ever changing.
 ACTIVE_STATUSES = ("active", "trialing", "succeeded")
+
+
+def _db_time(value: datetime | None) -> datetime | None:
+    """A datetime as the `subscribers` columns hold it: naive UTC.
+
+    The columns are TIMESTAMP (no time zone), and asyncpg refuses an aware
+    datetime for one ("can't subtract offset-naive and offset-aware datetimes").
+    Stripe's times (`stripe_api._epoch`) and the archive cutoff (`month_start`)
+    are aware UTC, so every datetime going in passes through here.
+    """
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 # What a manually-recorded (non-Stripe) purchase's status is set to. It mirrors
 # a successful one-time payment: nothing external will ever change it, so
@@ -92,7 +105,7 @@ async def create_subscriber(
             email,
             tier,
             status,
-            current_period_end,
+            _db_time(current_period_end),
             linked_by,
             payment_method,
             amount_cents,
@@ -180,7 +193,7 @@ async def archive_subscribers(
             RETURNING *;
             """,
             guild_id,
-            before,
+            _db_time(before),
             archived_by,
         )
 
@@ -263,7 +276,10 @@ async def linked_stripe_ids(pool: asyncpg.Pool) -> set[str]:
     the admin picks saves a confusing failure.
     """
     async with pool.acquire() as conn:
-        rows = await conn.fetch("SELECT stripe_subscription_id FROM subscribers;")
+        rows = await conn.fetch(
+            "SELECT stripe_subscription_id FROM subscribers "
+            "WHERE stripe_subscription_id IS NOT NULL;"
+        )
     return {row["stripe_subscription_id"] for row in rows}
 
 
@@ -318,7 +334,7 @@ async def relink_subscriber(
             payer_name,
             email,
             status,
-            current_period_end,
+            _db_time(current_period_end),
             relinked_by,
             product_id,
         )
@@ -342,5 +358,5 @@ async def update_subscriber_status(
             """,
             stripe_subscription_id,
             status,
-            current_period_end,
+            _db_time(current_period_end),
         )

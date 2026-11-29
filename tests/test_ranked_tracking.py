@@ -8,23 +8,7 @@ import pytest
 
 from modules.ranked_tracker import poller, tracking
 from modules.ranked_tracker.group import LIKELY_TARGET, NOT_FLAGGED, UNKNOWN
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
+from tests.helpers import fake_pool as _fake_pool
 
 
 @pytest.mark.asyncio

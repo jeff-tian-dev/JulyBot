@@ -17,6 +17,7 @@ A Discord bot for Clash of Clans clans, built around nine independent modules:
 - **On / testing / off** — `/toggle feature:<Roll call|Watchdog|X|YouTube> mode:<On|Testing|Off>`. Testing posts the same messages to the server's test channel (`/setup testchannel`) with every ping replaced by a plain name, so nobody is notified. Off posts nothing, but tracking keeps running.
 - **Tickets** — `/ticket setup|panel|type add|type edit|type remove|type list|role add|role remove|role list`. An admin posts a panel with one button per ticket type; pressing one opens a private channel under the tickets category with that type's own message at the top. Ticket staff roles (and admins) see every ticket and close it, which saves a transcript to the log channel and deletes the channel. `/ticket button add|edit|remove|list` adds **info buttons** to the panel: pressing one shows its message only to whoever pressed it, and opens no ticket. Per server.
 - **Event tickets** — `/eventticket …`, the same subcommands as `/ticket` (info buttons included), as a second, fully separate ticket system: its own panel channel, category, log channel, ticket types, staff roles and numbering (channels are `event-<type>-<number>`). Per server.
+- **Welcome** — `/welcome channel|message|preview|toggle` (on, testing or off; testing posts in the test channel without the ping). When someone joins, the bot pings them and posts an embed in the welcome channel: the admin's title and message (placeholders `{user}` `{name}` `{server}` `{count}`), their avatar, and an optional banner. Bots aren't welcomed. Per server.
 - **Setup and help** — `/setup status|modlog|watchdog|rollcall|testchannel|clan add|clan remove|pingrole` configures a server (everything is per server); `/help` lists the commands the viewer can use. The bot posts a welcome pointing at both when it joins a server.
 
 The Discord layer (`disnake` Cogs) is a thin shim. Each module is a plain Python package, callable and testable without a running bot.
@@ -269,7 +270,10 @@ See [database/models.py](database/models.py) for the exact DDL.
 python -m pytest tests/ -v
 ```
 
-Tests mock `asyncpg.Pool` and patch `aiohttp` calls — no Postgres or network access required. The DB-touching `_FakePoolAcquireCtx` helper in each test file shows the pattern for mocking pool acquisition.
+No Supabase, `.env` or network access is needed. Tests never read `.env`, and any attempt to reach the internet fails the test.
+
+- **`tests/test_db_*.py`** run the real schema and queries against a throwaway local Postgres ([pgserver](https://pypi.org/project/pgserver/), installed from `requirements.txt`). Each test gets a fresh database. Without pgserver (e.g. on Windows) these tests are skipped. Run only them with `python -m pytest tests/ -m db`.
+- **Everything else** mocks the pool (`tests/helpers.py`: `fake_pool`) and patches HTTP calls.
 
 ---
 
@@ -325,6 +329,7 @@ The Cogs listed in `COG_MODULES` in [discord_bot/bot.py](discord_bot/bot.py) are
 | `/ticket role add\|remove\|list <role>` | tickets (admin) | live |
 | `/ticket button add\|edit\|remove\|list` | tickets (admin) | live |
 | `/eventticket setup\|panel\|type …\|role …` (same options as `/ticket`) | event tickets (admin) | live |
+| `/welcome channel\|message\|preview\|toggle` | welcome (admin) | live |
 | `/help`                          | help               | live         |
 | `/agreement record <member> <method> <payer_name> <amount>` | agreements (admin) | live |
 | `/agreement lookup <member>`     | agreements (admin) | live         |

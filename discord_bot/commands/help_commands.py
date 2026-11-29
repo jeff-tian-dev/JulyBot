@@ -32,6 +32,7 @@ CATEGORIES = {
     "ModerationCommands": "Moderation",
     "TicketCommands": "Tickets",
     "EventTicketCommands": "Event tickets",
+    "WelcomeCommands": "Welcome",
     "SubscribeCommands": "Purchases",
     "PurchaseCommands": "Purchases",
     "AgreementCommands": "Purchases",

@@ -14,7 +14,6 @@ import disnake
 import pytest
 from disnake.ui.action_row import normalize_components_to_dict
 
-from database import models
 from modules.tickets import images, render, service, storage
 from modules.tickets.render import TicketError
 from modules.tickets.systems import TICKETS
@@ -30,31 +29,6 @@ def _no_info_buttons():
         yield
 OPENER_ID = 4242
 STAFF_ROLE_ID = 900
-
-
-class _FakeTransaction:
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
 
 
 def _type(**overrides) -> dict:
@@ -310,21 +284,6 @@ def test_channel_name(type_name, number, expected) -> None:
 def test_ticket_number_falls_back_to_the_id_for_old_tickets() -> None:
     assert render.ticket_number(_ticket(number=1000)) == 1000
     assert render.ticket_number(_ticket(number=None)) == 11
-
-
-def test_create_ticket_numbers_from_1000_under_a_lock() -> None:
-    """Two members opening at once must never share a number."""
-    import inspect
-    source = inspect.getsource(storage.create_ticket)
-    assert "FOR UPDATE" in source
-    assert "COALESCE(MAX(number) + 1, $5)" in source
-    assert storage.FIRST_TICKET_NUMBER == 1000
-
-
-def test_ticket_numbers_migration_is_guarded_and_wired() -> None:
-    sql = models.MIGRATE_TICKET_NUMBERS
-    assert "information_schema.columns" in sql and "pg_indexes" in sql
-    assert "idx_tickets_guild_number" in sql
 
 
 # --- transcript ---------------------------------------------------------------
@@ -891,59 +850,6 @@ async def test_refresh_never_raises_and_skips_a_server_with_no_panel() -> None:
 # --- storage + schema ---------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_create_ticket_lets_the_database_decide_who_wins() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=None)  # the insert lost the conflict
-    conn.execute = AsyncMock()
-    conn.transaction = MagicMock(return_value=_FakeTransaction())
-    result = await storage.create_ticket(
-        _fake_pool(conn), GUILD_ID, type_id=3, type_name="Support", opener_id=OPENER_ID
-    )
-    assert result is None
-    sql = conn.fetchrow.await_args.args[0]
-    assert "ON CONFLICT (guild_id, opener_id, type_id) WHERE closed_at IS NULL DO NOTHING" in sql
-
-
-@pytest.mark.asyncio
-async def test_claim_close_only_matches_an_open_ticket() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=None)
-    assert await storage.claim_close(_fake_pool(conn), 11, 2) is None
-    assert "closed_at IS NULL" in conn.fetchrow.await_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_remove_type_is_a_soft_delete_scoped_to_the_server() -> None:
-    conn = MagicMock()
-    conn.execute = AsyncMock(return_value="UPDATE 1")
-    assert await storage.remove_type(_fake_pool(conn), GUILD_ID, 3) is True
-    sql = conn.execute.await_args.args[0]
-    assert "DELETE" not in sql and "removed_at = NOW()" in sql and "guild_id = $2" in sql
-
-
-def test_schema_enforces_one_open_ticket_per_member_per_type() -> None:
-    assert "ON tickets (guild_id, opener_id, type_id) WHERE closed_at IS NULL" in models.CREATE_TICKETS
-    assert "WHERE removed_at IS NULL" in models.CREATE_TICKET_TYPES
-
-
-def test_ticket_tables_never_alter_guild_settings() -> None:
-    """A startup ALTER on a table every poller reads is what hung on 2026-10-29."""
-    for ddl in (
-        models.CREATE_TICKET_CONFIG,
-        models.CREATE_TICKET_TYPES,
-        models.CREATE_TICKET_STAFF_ROLES,
-        models.CREATE_TICKETS,
-    ):
-        assert "ALTER TABLE" not in ddl
-        assert "guild_settings" not in ddl
-
-
-def test_tickets_are_dropped_before_the_types_they_reference() -> None:
-    tables = models.ALL_TABLES
-    assert tables.index("tickets") < tables.index("ticket_types")
-
-
 # --- images -------------------------------------------------------------------
 
 
@@ -1072,16 +978,6 @@ async def test_republish_re_uploads_the_panel_thumbnail() -> None:
         await service.publish_panel("pool", guild)
     files = partial.edit.await_args.kwargs["files"]
     assert [f.filename for f in files] == ["panel.png", "panel-thumb.png"]
-
-
-def test_thumbnail_migration_is_guarded_and_stays_off_guild_settings() -> None:
-    """Every ALTER sits behind an information_schema check, so once the column
-    exists startup never takes the table lock again (the 2026-10-29 hang)."""
-    ddl = models.MIGRATE_TICKET_THUMBNAILS
-    assert "guild_settings" not in ddl
-    assert ddl.count("ALTER TABLE") == ddl.count("IF NOT EXISTS (") == 2
-    assert "panel_thumbnail VARCHAR(100)" in models.CREATE_TICKET_CONFIG
-    assert "thumbnail VARCHAR(100)" in models.CREATE_TICKET_TYPES
 
 
 def test_thumbnail_files_never_collide_with_banners() -> None:

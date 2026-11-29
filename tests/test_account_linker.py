@@ -6,23 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from modules.account_linker import linker
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
+from tests.helpers import fake_pool as _fake_pool
 
 
 @pytest.mark.asyncio
@@ -110,33 +94,6 @@ async def test_unlink_nonexistent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unlink_scopes_to_caller() -> None:
-    conn = MagicMock()
-    conn.execute = AsyncMock(return_value="DELETE 1")
-    pool = _fake_pool(conn)
-
-    result = await linker.unlink_account(pool, discord_id=1, coc_tag="#aaa")
-    assert result is True
-    # tag normalized and discord_id passed for scoping
-    args = conn.execute.await_args.args
-    assert args[1] == 1 and args[2] == "#AAA"
-
-
-@pytest.mark.asyncio
-async def test_get_all_accounts_only_returns_the_given_members() -> None:
-    """Links are global, but /dumpaccounts passes one server's member ids so an
-    admin only ever sees their own server's members."""
-    conn = MagicMock()
-    conn.fetch = AsyncMock(return_value=[])
-
-    await linker.get_all_accounts(_fake_pool(conn), [11, 22])
-
-    sql, *args = conn.fetch.await_args.args
-    assert "discord_id = ANY($1::bigint[])" in sql
-    assert args == [[11, 22]]
-
-
-@pytest.mark.asyncio
 async def test_get_all_accounts_with_no_members_skips_the_query() -> None:
     conn = MagicMock()
     conn.fetch = AsyncMock()
@@ -150,47 +107,6 @@ def _admin_conn(holder=None, insert_result="INSERT 0 1") -> MagicMock:
     conn.fetchrow = AsyncMock(return_value=holder)
     conn.execute = AsyncMock(return_value=insert_result)
     return conn
-
-
-@pytest.mark.asyncio
-async def test_admin_link_stores_an_unverified_link(monkeypatch) -> None:
-    conn = _admin_conn()
-    monkeypatch.setattr(linker, "_lookup_player", AsyncMock(return_value=("ok", "Chief")))
-
-    result = await linker.admin_link_account(_fake_pool(conn), 42, "2pp0jccl", admin_id=9)
-
-    assert result == {
-        "success": True, "coc_tag": "#2PP0JCCL", "coc_name": "Chief",
-        "already": False, "verified": False,
-    }
-    sql, *args = conn.execute.await_args.args
-    assert "FALSE" in sql and "ON CONFLICT (coc_tag) DO NOTHING" in sql
-    assert args == [42, "#2PP0JCCL", "Chief"]
-
-
-@pytest.mark.asyncio
-async def test_admin_link_never_takes_a_tag_from_another_user(monkeypatch) -> None:
-    """Links are global, so an admin in one server must not reassign someone's tag."""
-    conn = _admin_conn(holder={"discord_id": 77, "verified": True})
-    monkeypatch.setattr(linker, "_lookup_player", AsyncMock(return_value=("ok", "Chief")))
-
-    result = await linker.admin_link_account(_fake_pool(conn), 42, "#2PP0JCCL", admin_id=9)
-
-    assert result["success"] is False
-    assert result["holder_id"] == 77
-    conn.execute.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_admin_link_keeps_an_existing_verified_link_verified(monkeypatch) -> None:
-    conn = _admin_conn(holder={"discord_id": 42, "verified": True})
-    monkeypatch.setattr(linker, "_lookup_player", AsyncMock(return_value=("ok", "Chief")))
-
-    result = await linker.admin_link_account(_fake_pool(conn), 42, "#2PP0JCCL", admin_id=9)
-
-    assert result["success"] is True
-    assert result["already"] is True and result["verified"] is True
-    conn.execute.assert_not_awaited()
 
 
 @pytest.mark.asyncio

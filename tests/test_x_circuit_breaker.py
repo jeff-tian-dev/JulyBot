@@ -25,6 +25,14 @@ def _reset_breaker_state():
     scheduler._x_polling_disabled = False
 
 
+@pytest.fixture(autouse=True)
+def _no_website_feed():
+    """A successful poll goes on to the website feed. Unmocked, that logged into X
+    for real (with the .env cookies) and cost ~18s per run."""
+    with patch.object(scheduler, "poll_website_accounts", AsyncMock()):
+        yield
+
+
 def _bot_with_channel():
     bot = MagicMock(spec=disnake.Client)
     channel = MagicMock()

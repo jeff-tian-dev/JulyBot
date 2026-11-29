@@ -41,7 +41,8 @@ def _guild(channels=(), roles=()) -> MagicMock:
 
 
 def _fields(embed) -> dict[str, str]:
-    return {f.name: f.value for f in embed.fields}
+    # Feature sections carry their mode in the title ("Watchdog · 🟢 On"); key by the name alone.
+    return {f.name.split(" · ")[0]: f.value for f in embed.fields}
 
 
 # --- /setup status -------------------------------------------------------------
@@ -53,17 +54,49 @@ def test_status_flags_everything_missing_on_a_fresh_server() -> None:
         embed = setup_commands.build_status_embed(guild, {}, [])
 
     fields = _fields(embed)
-    assert "Not set" in fields["Mod log"] and "/setup modlog" in fields["Mod log"]
-    assert "No clans" in fields["Watchdog"] and "/setup watchdog" in fields["Watchdog"]
-    assert "/x setchannel" in fields["X posts"]
-    assert "/yt setchannel" in fields["YouTube videos"]
+    assert "Mod log: ⚠️ not set · `/setup modlog`" in fields["General"]
+    assert "Clans: ⚠️ none · `/setup clan add`" in fields["Watchdog"]
+    assert "/setup watchdog" in fields["Watchdog"]
+    assert "/x setchannel" in fields["X"]
+    assert "/yt setchannel" in fields["YouTube"]
     assert "/product add" in fields["Purchases"]
+    # Watchdog alerts + clans, X and YouTube channels, mod log.
+    assert embed.description == "⚠️ **5 things to fix**"
+    # Roll call is off by default, so its missing channel isn't a problem yet.
+    assert "Reports: ➖ not set · `/setup rollcall`" == fields["Roll call"]
+
+
+def test_status_titles_carry_the_mode_and_drop_the_explanations() -> None:
+    with patch.object(setup_commands, "settings", SimpleNamespace(X_COOKIES="c")):
+        embed = setup_commands.build_status_embed(_guild(), {"youtube_mode": "testing"}, [])
+    names = [f.name for f in embed.fields]
+    assert "Watchdog · 🟢 On" in names and "Roll call · ⚪ Off" in names
+    assert "YouTube · 🧪 Testing" in names
+    text = "\n".join(f.value for f in embed.fields)
+    assert "instead" not in text and "legend reset" not in text and "at most" not in text
+
+
+def test_status_says_nothing_to_fix_when_everything_is_set() -> None:
+    guild = _guild()
+    chans = [_channel(i, guild) for i in (1, 2, 3, 4)]
+    guild = _guild(channels=chans)
+    for c in chans:
+        c.guild = guild
+    config = {
+        "mod_log_channel_id": 1, "clan_watch_channel_id": 2,
+        "twitter_channel_id": 3, "youtube_channel_id": 4,
+    }
+    with patch.object(setup_commands, "settings", SimpleNamespace(X_COOKIES="c")):
+        embed = setup_commands.build_status_embed(
+            guild, config, [{"clan_tag": "#2PP", "clan_name": "July"}]
+        )
+    assert embed.description == "✅ **Nothing to fix**"
 
 
 def test_status_counts_the_subscribe_buttons() -> None:
     with patch.object(setup_commands, "settings", SimpleNamespace(X_COOKIES="")):
         fields = _fields(setup_commands.build_status_embed(_guild(), {}, [], 2))
-    assert "2 buttons" in fields["Purchases"]
+    assert fields["Purchases"] == "`/subscribe` buttons: ✅ 2"
 
 
 def test_status_shows_configured_values_and_missing_permissions() -> None:
@@ -78,11 +111,11 @@ def test_status_shows_configured_values_and_missing_permissions() -> None:
     with patch.object(setup_commands, "settings", SimpleNamespace(X_COOKIES="")):
         fields = _fields(setup_commands.build_status_embed(guild, config, clans))
 
-    assert fields["Mod log"] == "✅ <#1>"
-    assert "July" in fields["Watchdog"] and "#2PP" in fields["Watchdog"]
-    assert "missing: Embed Links" in fields["Watchdog"]
+    assert "Mod log: ✅ <#1>" in fields["General"]
+    assert "Clans: ✅ July (`#2PP`)" in fields["Watchdog"]
+    assert "Alerts: ⚠️ <#2> · missing Embed Links" in fields["Watchdog"]
     # X needs operator cookies; without them it's unavailable on every server.
-    assert "Not available" in fields["X posts"]
+    assert "Not available" in fields["X"]
 
 
 def test_status_warns_when_a_ping_role_cannot_notify() -> None:
@@ -93,7 +126,7 @@ def test_status_warns_when_a_ping_role_cannot_notify() -> None:
     with patch.object(setup_commands, "settings", SimpleNamespace(X_COOKIES="")):
         fields = _fields(setup_commands.build_status_embed(guild, config, []))
 
-    assert "can't mention it" in fields["YouTube videos"]
+    assert "Ping: ⚠️ <@&9> · not mentionable" in fields["YouTube"]
 
 
 # --- channel / role setters ----------------------------------------------------

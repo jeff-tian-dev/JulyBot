@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from database import models
 from modules.subscriptions import payment_links, stripe_api
 
 PAGE = "https://seventhmonth.com/sub/"
@@ -153,53 +152,12 @@ async def test_page_links_are_found_and_deduplicated() -> None:
 
 
 @pytest.mark.asyncio
-async def test_claim_is_first_come_and_reports_the_owner() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value={"guild_id": 99})
-
-    owner = await payment_links.claim_link(_fake_pool(conn), 1, 3, "plink_a", LINK_A)
-
-    sql, *args = conn.fetchrow.await_args.args
-    assert "ON CONFLICT (plink_id) DO NOTHING" in sql
-    assert args == ["plink_a", LINK_A, 1, 3]
-    assert owner == 99
-
-
-@pytest.mark.asyncio
 async def test_claim_survives_losing_a_simultaneous_race() -> None:
     conn = MagicMock()
     conn.fetchrow = AsyncMock(return_value=None)
     conn.fetchval = AsyncMock(return_value=42)
 
     assert await payment_links.claim_link(_fake_pool(conn), 1, 3, "plink_a", LINK_A) == 42
-
-
-@pytest.mark.asyncio
-async def test_product_lookup_is_scoped_to_the_server() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=None)
-
-    await payment_links.product_for_link(_fake_pool(conn), 1, "plink_a")
-
-    sql, *args = conn.fetchrow.await_args.args
-    assert "l.guild_id = $2" in sql
-    assert args == ["plink_a", 1]
-    assert await payment_links.product_for_link(_fake_pool(conn), 1, None) is None
-
-
-@pytest.mark.asyncio
-async def test_release_only_touches_that_products_links() -> None:
-    conn = MagicMock()
-    conn.execute = AsyncMock(return_value="DELETE 2")
-
-    assert await payment_links.release_product_links(_fake_pool(conn), 3) == 2
-    assert conn.execute.await_args.args[1] == 3
-
-
-def test_link_ownership_is_keyed_on_the_stripe_id() -> None:
-    """The primary key is what makes ownership one server per link."""
-    assert "plink_id VARCHAR(64) PRIMARY KEY" in models.CREATE_STRIPE_PAYMENT_LINKS
-    assert models.ALL_TABLES[0] == "stripe_payment_links"  # dropped before products
 
 
 # --- scanning a product ------------------------------------------------------------------
@@ -272,7 +230,6 @@ async def test_guild_checkouts_list_only_that_servers_links() -> None:
     refresh.assert_awaited_once()  # pages re-scanned first, so new links count
     assert list(checkouts.await_args.args[0]) == ["plink_a"]
     assert result == ["a payment"]
-
 
 
 @pytest.mark.asyncio

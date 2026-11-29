@@ -1,4 +1,4 @@
-"""Unit tests for the agreements module: rendering and storage.
+"""Unit tests for the agreements module's rendering (storage: test_db_agreements.py).
 
 Three row shapes must all render, and that is the thing most likely to regress:
 historical moderator-driven rows (payer_name / payment_method / payment_contact
@@ -10,28 +10,8 @@ real dispute evidence, so all three are covered here.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock
 
-import pytest
-
-from modules.agreements import storage, validation
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
+from modules.agreements import validation
 
 
 SIGNED_AT = datetime(2026, 8, 30, 12, 0, 0, tzinfo=timezone.utc)
@@ -232,59 +212,6 @@ def test_lookup_embed_lists_status_per_row() -> None:
     assert embed.footer.text == "3 agreement(s) for this buyer"
 
 
-# --- storage ------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_get_agreement_returns_none_when_missing() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=None)
-    assert await storage.get_agreement(_fake_pool(conn), 999) is None
-
-
-@pytest.mark.asyncio
-async def test_list_agreements_for_buyer_orders_newest_first() -> None:
-    conn = MagicMock()
-    conn.fetch = AsyncMock(return_value=[_self_serve_row(id=2), _self_serve_row(id=1)])
-
-    rows = await storage.list_agreements_for_buyer(_fake_pool(conn), 7, 4242)
-
-    assert [r["id"] for r in rows] == [2, 1]
-    sql, *args = conn.fetch.await_args.args
-    assert "ORDER BY created_at DESC" in sql
-    # Scoped to the asking server: another server's agreements never show up.
-    assert "guild_id = $1" in sql
-    assert args == [7, 4242]
-
-
-@pytest.mark.asyncio
-async def test_sign_agreement_requires_matching_buyer_and_unsigned() -> None:
-    """Retained for the historical flow: the buyer_id match stops anyone but
-    the addressed buyer signing, and the signed_at IS NULL guard makes a
-    double-click a no-op."""
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_moderator_row())
-
-    await storage.sign_agreement(_fake_pool(conn), 7, 4242)
-
-    sql, *args = conn.fetchrow.await_args.args
-    assert "signed_at IS NULL" in sql
-    assert "buyer_id = $2" in sql
-    assert args == [7, 4242]
-
-
-@pytest.mark.asyncio
-async def test_void_agreement_never_touches_signed_at() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_moderator_row())
-
-    await storage.void_agreement(_fake_pool(conn), 7, voided_by=555, reason="refunded")
-
-    sql = conn.fetchrow.await_args.args[0]
-    assert "voided_at = NOW()" in sql
-    assert "signed_at" not in sql.split("WHERE")[0]
-
-
 # --- confirmation -------------------------------------------------------------
 
 
@@ -389,146 +316,6 @@ def test_status_embed_prefers_voided_over_confirmed() -> None:
     assert validation.status_embed(row).title == "Purchase Cancelled"
 
 
-# --- confirmation storage -----------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_create_pending_agreement_inserts_unsigned() -> None:
-    """The row exists before the buyer signs, because the persistent view's
-    custom_ids need an id to encode."""
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_self_serve_row(signed_at=None))
-
-    await storage.create_pending_agreement(
-        _fake_pool(conn),
-        guild_id=1,
-        channel_id=99,
-        buyer_id=4242,
-        sent_by=555,
-        agreement_text="TERMS",
-    )
-
-    sql, *args = conn.fetchrow.await_args.args
-    assert "INSERT INTO agreements" in sql
-    assert "signed_at" not in sql
-    # No product yet: the buyer picks on the website; set_product fills it in.
-    assert args == [1, 99, 4242, 555, "TERMS", None, None, None]
-
-
-@pytest.mark.asyncio
-async def test_pending_agreement_limited_to_one_product_names_it() -> None:
-    """With one product the purchase is already known, so it's set up front."""
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_self_serve_row(signed_at=None))
-
-    await storage.create_pending_agreement(
-        _fake_pool(conn), guild_id=1, channel_id=99, buyer_id=4242, sent_by=555,
-        offered_products=[{"id": 3, "name": "July Sub"}],
-    )
-
-    assert conn.fetchrow.await_args.args[-3:] == ([3], 3, "July Sub")
-
-
-@pytest.mark.asyncio
-async def test_pending_agreement_limited_to_several_products_leaves_product_open() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_self_serve_row(signed_at=None))
-
-    await storage.create_pending_agreement(
-        _fake_pool(conn), guild_id=1, channel_id=99, buyer_id=4242, sent_by=555,
-        offered_products=[{"id": 3, "name": "July Sub"}, {"id": 4, "name": "CWL packs"}],
-    )
-
-    assert conn.fetchrow.await_args.args[-3:] == ([3, 4], None, None)
-
-
-def test_offered_products_migration_is_present() -> None:
-    from database import models
-
-    assert "offered_product_ids INTEGER[]" in models.MIGRATE_AGREEMENTS_OFFERED_PRODUCTS
-
-
-@pytest.mark.asyncio
-async def test_set_product_never_overwrites_a_known_product() -> None:
-    conn = MagicMock()
-    conn.execute = AsyncMock()
-
-    await storage.set_product(_fake_pool(conn), 7, 3, "July Sub")
-
-    sql, *args = conn.execute.await_args.args
-    assert "product_id IS NULL" in sql
-    assert args == [7, 3, "July Sub"]
-
-
-@pytest.mark.asyncio
-async def test_confirm_agreement_guards_live_in_sql() -> None:
-    """Confirming must be impossible for an already-confirmed or cancelled
-    purchase even if a handler check is missed.
-
-    There is deliberately NO signed_at guard: terms moved into Stripe Checkout,
-    so new purchases never have an in-Discord signature and requiring one would
-    block every confirmation."""
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_self_serve_row())
-
-    await storage.confirm_agreement(_fake_pool(conn), 7, confirmed_by=555)
-
-    sql, *args = conn.fetchrow.await_args.args
-    assert "signed_at IS NOT NULL" not in sql
-    assert "confirmed_at IS NULL" in sql
-    assert "voided_at IS NULL" in sql
-    assert args == [7, 555]
-
-
-@pytest.mark.asyncio
-async def test_confirm_agreement_returns_none_when_not_eligible() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=None)
-    assert await storage.confirm_agreement(_fake_pool(conn), 7, confirmed_by=555) is None
-
-
-@pytest.mark.asyncio
-async def test_sign_agreement_refuses_a_cancelled_purchase() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=None)
-
-    await storage.sign_agreement(_fake_pool(conn), 7, 4242)
-
-    assert "voided_at IS NULL" in conn.fetchrow.await_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_list_views_to_restore_excludes_terminal_rows() -> None:
-    """A confirmed or cancelled purchase shows its final state with dead
-    buttons, so restoring a view for it would waste a registration."""
-    conn = MagicMock()
-    conn.fetch = AsyncMock(return_value=[{"id": 1, "buyer_id": 4242, "signed_at": None}])
-
-    rows = await storage.list_views_to_restore(_fake_pool(conn))
-
-    assert len(rows) == 1
-    sql = conn.fetch.await_args.args[0]
-    assert "message_id IS NOT NULL" in sql
-    assert "voided_at IS NULL" in sql
-    assert "confirmed_at IS NULL" in sql
-
-
-@pytest.mark.asyncio
-async def test_set_payer_name_backfills_the_column() -> None:
-    """The retired moderator flow left payer_name behind; linking a Stripe
-    subscription fills it, which is what puts a real person on the receipt."""
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_self_serve_row(payer_name="Jane Doe"))
-
-    result = await storage.set_payer_name(_fake_pool(conn), 7, "Jane Doe")
-
-    assert result["payer_name"] == "Jane Doe"
-    sql, *args = conn.fetchrow.await_args.args
-    assert "UPDATE agreements" in sql
-    assert "payer_name = $2" in sql
-    assert args == [7, "Jane Doe"]
-
-
 # --- payment_method must not default to PayPal --------------------------------
 
 
@@ -546,22 +333,6 @@ def test_receipt_for_a_stripe_purchase_never_says_paypal() -> None:
     assert "PayPal" not in text
     assert "Payment Method" not in text
     assert "Jane Doe" in text
-
-
-def test_payment_method_default_is_dropped_and_backfilled_rows_cleared() -> None:
-    """Pins both halves of the fix together, because either alone leaves
-    'PayPal' on a Stripe receipt: DROP DEFAULT stops new rows getting it, and
-    the UPDATE clears rows written while the default was still live."""
-    from database import models
-
-    assert (
-        "ALTER TABLE agreements ALTER COLUMN payment_method DROP DEFAULT;"
-        in models.MIGRATE_AGREEMENTS_SELF_SERVE
-    )
-    # Only self-serve rows — a moderator-flow row's 'PayPal' is real evidence
-    # of how that buyer actually paid, and must survive.
-    assert "payment_contact IS NULL" in models.CLEAR_DEFAULTED_PAYMENT_METHOD
-    assert "payment_method = 'PayPal'" in models.CLEAR_DEFAULTED_PAYMENT_METHOD
 
 
 def test_historical_paypal_rows_still_render() -> None:
@@ -662,40 +433,3 @@ def test_stripe_purchases_still_say_stripe() -> None:
     """The manual branch must not swallow the Stripe path."""
     embed = validation.status_embed(_self_serve_row(signed_at=None))
     assert "Stripe" in embed.description
-
-
-@pytest.mark.asyncio
-async def test_create_manual_agreement_stores_the_payment_details() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_manual_row())
-
-    await storage.create_manual_agreement(
-        _fake_pool(conn),
-        guild_id=1,
-        channel_id=99,
-        buyer_id=4242,
-        sent_by=555,
-        payment_method="Venmo",
-        payer_name="Cash Buyer",
-        amount_cents=3500,
-        agreement_text="TERMS",
-    )
-
-    sql, *args = conn.fetchrow.await_args.args
-    assert "INSERT INTO agreements" in sql
-    assert args == [1, 99, 4242, 555, "Venmo", "Cash Buyer", 3500, "TERMS"]
-
-
-@pytest.mark.asyncio
-async def test_sign_agreement_still_guards_buyer_and_double_click() -> None:
-    """Reinstated for the manual flow, so its guards matter again."""
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_manual_row(signed_at=SIGNED_AT))
-
-    await storage.sign_agreement(_fake_pool(conn), 7, 4242)
-
-    sql, *args = conn.fetchrow.await_args.args
-    assert "buyer_id = $2" in sql
-    assert "signed_at IS NULL" in sql
-    assert "voided_at IS NULL" in sql
-    assert args == [7, 4242]

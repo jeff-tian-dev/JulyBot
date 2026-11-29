@@ -151,33 +151,3 @@ async def list_downloaders(pool: asyncpg.Pool, base_post_id: int) -> list[asyncp
             "WHERE base_post_id = $1 ORDER BY fetched_at ASC;",
             base_post_id,
         )
-
-
-async def list_base_post_ids(pool: asyncpg.Pool) -> list[int]:
-    """All published base post ids — used to re-register views on startup."""
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT id FROM base_posts WHERE message_id IS NOT NULL ORDER BY id;"
-        )
-    return [row["id"] for row in rows]
-
-
-async def list_views_to_restore(pool: asyncpg.Pool) -> list[asyncpg.Record]:
-    """Every published post with the data needed to rebuild its view.
-
-    One query with a LEFT JOIN aggregate instead of a count per post, so startup
-    stays O(1) queries no matter how many base posts exist.
-    """
-    async with pool.acquire() as conn:
-        return await conn.fetch(
-            """
-            SELECT p.id,
-                   p.stats_admin_only,
-                   COUNT(d.user_id) AS download_count
-            FROM base_posts p
-            LEFT JOIN base_post_downloads d ON d.base_post_id = p.id
-            WHERE p.message_id IS NOT NULL
-            GROUP BY p.id, p.stats_admin_only
-            ORDER BY p.id;
-            """
-        )

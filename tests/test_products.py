@@ -4,34 +4,16 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import asyncpg
 import disnake
 import pytest
 
 from discord_bot.commands import product_commands, purchase_commands
 from modules.agreements.validation import receipt_text, status_embed
 from modules.subscriptions import payment_links, products
-from modules.subscriptions import storage as subscriber_storage
+from tests.helpers import fake_pool as _fake_pool
 
 NOW = datetime(2026, 9, 26, 12, 0, 0, tzinfo=timezone.utc)
 LINK = "https://seventhmonth.com/sub/"
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
 
 
 def _product(**overrides):
@@ -115,46 +97,6 @@ def _add_conn(*, existing: int = 0, row=None, error=None) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_add_product_inserts_cleaned_values() -> None:
-    conn = _add_conn()
-
-    await products.add_product(
-        _fake_pool(conn), guild_id=1, name=" July Sub ", payment_link=LINK,
-        description="", created_by=555,
-    )
-
-    sql, *args = conn.fetchrow.await_args.args
-    assert "INSERT INTO products" in sql
-    assert args == [1, "July Sub", LINK, None, 555]
-    # The cap is counted per server.
-    assert conn.fetchval.await_args.args[1] == 1
-
-
-@pytest.mark.asyncio
-async def test_add_product_duplicate_name_is_a_friendly_error() -> None:
-    conn = _add_conn(error=asyncpg.UniqueViolationError("dup"))
-
-    with pytest.raises(products.DuplicateProductError, match="already exists"):
-        await products.add_product(
-            _fake_pool(conn), guild_id=1, name="July Sub", payment_link=LINK,
-            description=None, created_by=555,
-        )
-
-
-@pytest.mark.asyncio
-async def test_add_product_refuses_past_the_per_server_cap() -> None:
-    """Every product is a button on one message, and Discord caps buttons."""
-    conn = _add_conn(existing=products.MAX_PRODUCTS_PER_GUILD)
-
-    with pytest.raises(products.ProductError, match="Remove one first"):
-        await products.add_product(
-            _fake_pool(conn), guild_id=1, name="One more", payment_link=LINK,
-            description=None, created_by=555,
-        )
-    conn.fetchrow.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_bad_input_never_reaches_the_database() -> None:
     conn = _add_conn()
 
@@ -165,36 +107,6 @@ async def test_bad_input_never_reaches_the_database() -> None:
         )
     conn.fetchval.assert_not_awaited()
     conn.fetchrow.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_remove_product_is_a_soft_delete() -> None:
-    """Past purchases reference the row, so it is never DELETEd."""
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=_product(removed_at=NOW))
-
-    await products.remove_product(_fake_pool(conn), 1, "july sub", removed_by=555)
-
-    sql = conn.fetchrow.await_args.args[0]
-    assert "UPDATE products" in sql
-    assert "removed_at = NOW()" in sql
-    assert "DELETE" not in sql
-    assert "lower(name) = lower($2)" in sql
-
-
-@pytest.mark.asyncio
-async def test_lookups_only_see_live_products_of_one_server() -> None:
-    conn = MagicMock()
-    conn.fetchrow = AsyncMock(return_value=None)
-    conn.fetch = AsyncMock(return_value=[])
-    pool = _fake_pool(conn)
-
-    await products.get_product_by_name(pool, 1, "July Sub")
-    await products.list_products(pool, 1)
-
-    for sql in (conn.fetchrow.await_args.args[0], conn.fetch.await_args.args[0]):
-        assert "removed_at IS NULL" in sql
-        assert "guild_id = $1" in sql
 
 
 def test_matching_names_filters_case_insensitively() -> None:
@@ -241,32 +153,6 @@ def test_complete_name_list_drops_choices_over_discords_limit() -> None:
 
 
 # --- every purchase counts ---------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_every_purchase_counts_as_active_and_is_archived() -> None:
-    """All purchases are products now, so none may be filtered out by product."""
-    conn = MagicMock()
-    conn.fetch = AsyncMock(return_value=[])
-    pool = _fake_pool(conn)
-
-    await subscriber_storage.list_active_subscribers(pool, 1)
-    assert "product_id" not in conn.fetch.await_args.args[0]
-
-    await subscriber_storage.archive_subscribers(pool, 1, before=NOW, archived_by=555)
-    assert "product_id" not in conn.fetch.await_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_purchase_log_joins_the_product_name() -> None:
-    conn = MagicMock()
-    conn.fetch = AsyncMock(return_value=[])
-
-    await subscriber_storage.list_recent_subscribers(_fake_pool(conn), 1)
-
-    sql = conn.fetch.await_args.args[0]
-    assert "LEFT JOIN products" in sql
-    assert "product_name" in sql
 
 
 # --- rendering ------------------------------------------------------------------

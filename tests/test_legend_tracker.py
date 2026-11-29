@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from modules.legend_tracker import poller, snapshots
+from tests.helpers import fake_pool as _fake_pool
 
 
 class _RaisingGetCtx:
@@ -20,23 +21,6 @@ class _RaisingGetCtx:
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         return None
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
 
 
 @pytest.mark.asyncio

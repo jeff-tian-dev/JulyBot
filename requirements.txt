@@ -13,4 +13,5 @@ tweety-ns>=2.4.0
 feedparser>=6.0.0
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
+pgserver>=0.1.4; sys_platform != "win32"
 stripe>=10.0.0

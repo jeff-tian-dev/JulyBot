@@ -6,23 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from modules.roster import storage
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
+from tests.helpers import fake_pool as _fake_pool
 
 
 def test_clean_name_rejects_blank() -> None:

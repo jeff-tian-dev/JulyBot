@@ -448,11 +448,17 @@ ALTER TABLE agreements ALTER COLUMN channel_id DROP NOT NULL;
 # (payment_contact was NOT NULL until MIGRATE_AGREEMENTS_SELF_SERVE), so its rows always
 # have it and are left untouched — their 'PayPal' is real dispute evidence. A `/subscribe`
 # row never sets it. That makes the split reliable without guessing from timestamps.
+#
+# Also skips rows WITH an amount: `/agreement record` (a manual purchase) stores a real
+# 'PayPal' with no payment_contact, and is the only writer of agreements.amount_cents.
+# Without that clause every restart erased the method from manual PayPal purchases, and
+# their receipts then described them as Stripe purchases.
 CLEAR_DEFAULTED_PAYMENT_METHOD = """
 UPDATE agreements
    SET payment_method = NULL
  WHERE payment_method = 'PayPal'
-   AND payment_contact IS NULL;
+   AND payment_contact IS NULL
+   AND amount_cents IS NULL;
 """
 
 # Records who linked this agreement to a live Stripe subscription — see the table comment.
@@ -901,6 +907,38 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_event_ticket_panel_buttons_guild_label
     ON event_ticket_panel_buttons (guild_id, lower(label));
 """
 
+# One row per server: where /welcome posts and what it says. Its own table, not
+# guild_settings columns, so no startup ALTER ever locks a table every poller
+# reads (the 2026-10-29 hang). NULL title and body = the built-in default text.
+# `mode` is on/testing/off (see modules/guild_config/modes.py); NULL falls back
+# to `enabled`, which set_mode keeps in step (enabled = mode != 'off').
+CREATE_WELCOME_CONFIG = """
+CREATE TABLE IF NOT EXISTS welcome_config (
+    guild_id BIGINT PRIMARY KEY,
+    channel_id BIGINT,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    mode VARCHAR(10),
+    title VARCHAR(256),
+    body TEXT,
+    image VARCHAR(100),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+"""
+
+# welcome_config shipped without `mode` (2026-11-26). Guarded so the ALTER, and
+# its table lock, only ever runs once.
+MIGRATE_WELCOME_MODE = """
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'welcome_config' AND column_name = 'mode'
+    ) THEN
+        ALTER TABLE welcome_config ADD COLUMN mode VARCHAR(10);
+    END IF;
+END $$;
+"""
+
 ALL_TABLES = (
     "stripe_payment_links",
     "event_ticket_panel_buttons",
@@ -933,6 +971,7 @@ ALL_TABLES = (
     "base_cache",
     "watched_channels",
     "guild_settings",
+    "welcome_config",  # no foreign keys; order doesn't matter
 )
 
 
@@ -1026,11 +1065,12 @@ async def create_tables(pool: asyncpg.Pool, home_guild_id: int = 0) -> None:
         await conn.execute(MIGRATE_AGREEMENTS_SELF_SERVE)
         logger.info("Applying agreements confirmation migration if needed")
         await conn.execute(MIGRATE_AGREEMENTS_CONFIRMATION)
-        # Must run AFTER the self-serve migration, which drops the DEFAULT that wrote these.
-        logger.info("Clearing defaulted PayPal payment_method from self-serve rows")
-        await conn.execute(CLEAR_DEFAULTED_PAYMENT_METHOD)
         logger.info("Applying agreements amount migration if needed")
         await conn.execute(MIGRATE_AGREEMENTS_AMOUNT)
+        # Must run AFTER the self-serve migration, which drops the DEFAULT that wrote these,
+        # and after the amount migration, since it reads amount_cents.
+        logger.info("Clearing defaulted PayPal payment_method from self-serve rows")
+        await conn.execute(CLEAR_DEFAULTED_PAYMENT_METHOD)
 
         logger.info("Creating table ranked_tracking if not exists")
         await conn.execute(CREATE_RANKED_TRACKING)
@@ -1072,6 +1112,10 @@ async def create_tables(pool: asyncpg.Pool, home_guild_id: int = 0) -> None:
         await conn.execute(CREATE_EVENT_TICKET_STAFF_ROLES)
         # After event_ticket_types: it references them.
         await conn.execute(CREATE_EVENT_TICKETS)
+
+        logger.info("Creating table welcome_config if not exists")
+        await conn.execute(CREATE_WELCOME_CONFIG)
+        await conn.execute(MIGRATE_WELCOME_MODE)
 
         logger.info("Creating ticket panel button tables if not exist")
         await conn.execute(CREATE_TICKET_PANEL_BUTTONS)

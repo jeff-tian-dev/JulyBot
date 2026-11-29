@@ -7,23 +7,7 @@ import pytest
 
 from modules.announce import base_poster, base_storage
 from modules.announce.poster import PostError
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
+from tests.helpers import fake_pool as _fake_pool
 
 
 # --- link validation --------------------------------------------------------
@@ -302,21 +286,6 @@ def test_downloaders_embed_truncates_long_lists() -> None:
 
 
 @pytest.mark.asyncio
-async def test_record_download_is_idempotent_per_user() -> None:
-    conn = MagicMock()
-    conn.execute = AsyncMock(return_value="INSERT 0 0")
-    conn.fetchval = AsyncMock(return_value=3)
-    pool = _fake_pool(conn)
-
-    count = await base_storage.record_download(pool, base_post_id=7, user_id=42)
-
-    assert count == 3
-    # The insert must swallow duplicates so the tally stays unique-per-user.
-    sql = conn.execute.await_args.args[0]
-    assert "ON CONFLICT DO NOTHING" in sql
-
-
-@pytest.mark.asyncio
 async def test_update_base_post_only_sets_provided_fields() -> None:
     conn = MagicMock()
     conn.fetchrow = AsyncMock(return_value={"id": 1})
@@ -373,33 +342,3 @@ async def test_create_base_post_persists_stats_flag() -> None:
 
     params = conn.fetchrow.await_args.args[1:]
     assert params[-1] is True
-
-
-@pytest.mark.asyncio
-async def test_list_views_to_restore_is_a_single_query() -> None:
-    conn = MagicMock()
-    conn.fetch = AsyncMock(
-        return_value=[{"id": 1, "stats_admin_only": True, "download_count": 4}]
-    )
-    pool = _fake_pool(conn)
-
-    rows = await base_storage.list_views_to_restore(pool)
-
-    # One aggregate query, not a count per post.
-    conn.fetch.assert_awaited_once()
-    sql = conn.fetch.await_args.args[0]
-    assert "LEFT JOIN base_post_downloads" in sql
-    assert "message_id IS NOT NULL" in sql
-    assert rows[0]["download_count"] == 4
-
-
-@pytest.mark.asyncio
-async def test_list_base_post_ids_skips_unpublished() -> None:
-    conn = MagicMock()
-    conn.fetch = AsyncMock(return_value=[{"id": 1}, {"id": 4}])
-    pool = _fake_pool(conn)
-
-    ids = await base_storage.list_base_post_ids(pool)
-
-    assert ids == [1, 4]
-    assert "message_id IS NOT NULL" in conn.fetch.await_args.args[0]

@@ -21,6 +21,8 @@ from modules.subscriptions import products
 from modules.tickets import service as ticket_service
 from modules.tickets import storage as ticket_storage
 from modules.tickets.systems import EVENT_TICKETS, TICKETS, TicketSystem
+from modules.welcome import storage as welcome_storage
+from modules.welcome.welcomer import mode_of as welcome_mode_of
 
 logger = logging.getLogger(__name__)
 
@@ -54,53 +56,59 @@ def missing_post_perms(channel) -> list[str]:
     return [_perm_label(p) for p in POSTING_PERMS if not getattr(perms, p)]
 
 
-def _channel_line(guild: disnake.Guild, channel_id: int | None, fix: str) -> str:
+# /setup status marks. Only WARN counts towards "needs attention"; UNSET is for
+# things that are optional, or only matter once a feature is switched on.
+OK = "✅"
+WARN = "⚠️"
+UNSET = "➖"
+MODE_BADGES = {modes.ON: "🟢 On", modes.TESTING: "🧪 Testing", modes.OFF: "⚪ Off"}
+
+
+def _channel_status(
+    guild: disnake.Guild, channel_id: int | None, fix: str, *, required: bool = True
+) -> str:
+    """✅ #channel, or what's wrong and the one command that fixes it."""
     if not channel_id:
-        return f"⚠️ Not set — `{fix}`"
+        return f"{WARN if required else UNSET} not set · `{fix}`"
     channel = guild.get_channel(channel_id)
     if channel is None:
-        return f"⚠️ Channel was deleted — `{fix}`"
+        return f"{WARN} deleted · `{fix}`"
     missing = missing_post_perms(channel)
     if missing:
-        return f"⚠️ {channel.mention} — I'm missing: {', '.join(missing)}"
-    return f"✅ {channel.mention}"
+        return f"{WARN} {channel.mention} · missing {', '.join(missing)}"
+    return f"{OK} {channel.mention}"
 
 
-def _role_line(guild: disnake.Guild, role_id: int | None, feed: str) -> str:
-    fix = f"/setup pingrole feed:{FEED_LABELS[feed]}"
+def _ping_status(guild: disnake.Guild, role_id: int | None) -> str:
+    fix = "/setup pingrole"
     if not role_id:
-        return f"No ping role (posts don't mention anyone) — `{fix}` to add one"
+        return f"{UNSET} none · `{fix}`"
     role = guild.get_role(role_id)
     if role is None:
-        return f"⚠️ Ping role was deleted — `{fix}`"
+        return f"{WARN} deleted · `{fix}`"
     if not role.mentionable and not guild.me.guild_permissions.mention_everyone:
-        return f"⚠️ Pings {role.mention}, but I can't mention it — make it mentionable"
-    return f"Pings {role.mention}"
+        return f"{WARN} {role.mention} · not mentionable"
+    return f"{OK} {role.mention}"
 
 
-def _mode_line(config: dict, feature: str) -> str:
-    """One feature's /toggle mode for /setup status."""
-    mode = modes.mode_of(config, feature)
-    label = modes.FEATURES[feature].label
-    if mode == modes.ON:
-        return "Mode: 🟢 On"
-    if mode == modes.OFF:
-        return f"Mode: ⚪ Off — `/toggle feature:{label} mode:On` to turn it on"
-    test_channel_id = config.get(modes.TEST_CHANNEL_COLUMN)
-    if not test_channel_id:
-        return "Mode: 🧪 Testing — ⚠️ no test channel, so nothing posts — `/setup testchannel`"
-    return f"Mode: 🧪 Testing — posts go to <#{test_channel_id}> instead, without pings"
+def _feature_title(config: dict, feature: str, title: str) -> str:
+    """A section title carrying the feature's /toggle mode, e.g. "Watchdog · 🟢 On"."""
+    return f"{title} · {MODE_BADGES[modes.mode_of(config, feature)]}"
 
 
-def _test_channel_line(guild: disnake.Guild, config: dict) -> str:
-    if config.get(modes.TEST_CHANNEL_COLUMN):
-        return _channel_line(guild, config.get(modes.TEST_CHANNEL_COLUMN), "/setup testchannel")
+def _is_on(config: dict, feature: str) -> bool:
+    return modes.mode_of(config, feature) == modes.ON
+
+
+def _test_channel_status(guild: disnake.Guild, config: dict, also_testing: tuple = ()) -> str:
     testing = [
         f.label for key, f in modes.FEATURES.items() if modes.mode_of(config, key) == modes.TESTING
-    ]
-    if testing:
-        return f"⚠️ Not set, but {', '.join(testing)} is in testing mode — `/setup testchannel`"
-    return "Not set — `/setup testchannel` before using testing mode"
+    ] + list(also_testing)
+    if not config.get(modes.TEST_CHANNEL_COLUMN) and testing:
+        return f"{WARN} needed for {', '.join(testing)} · `/setup testchannel`"
+    return _channel_status(
+        guild, config.get(modes.TEST_CHANNEL_COLUMN), "/setup testchannel", required=False
+    )
 
 
 def toggle_reply(config: dict, feature: str, mode: str) -> str:
@@ -131,51 +139,57 @@ def toggle_reply(config: dict, feature: str, mode: str) -> str:
 def tickets_line(
     guild: disnake.Guild, tickets: dict | None, system: TicketSystem = TICKETS
 ) -> str:
-    """The Tickets (or Event tickets) field of /setup status.
+    """The Tickets (or Event tickets) section of /setup status.
 
     `tickets` is {"config", "staff_role_ids", "type_count", "open_count"}, or
     None when that system's setup command was never run.
     """
-    noun, plural = system.noun, system.plural
     config = (tickets or {}).get("config")
     if not config:
-        return f"Not set up — {system.cmd('setup')}"
+        return f"{UNSET} not set up · {system.cmd('setup')}"
+    redo = system.cmd("setup")
     panel = guild.get_channel(config.get("panel_channel_id") or 0)
     category = guild.get_channel(config.get("category_id") or 0)
     log = guild.get_channel(config.get("log_channel_id") or 0)
     lines = []
-    if panel is None or category is None or log is None:
-        lines.append(f"⚠️ A {noun} channel or the category was deleted — {system.cmd('setup')}")
+
+    if panel is None:
+        lines.append(f"Panel: {WARN} deleted · {redo}")
+    elif not config.get("panel_message_id"):
+        lines.append(f"Panel: {WARN} not posted in {panel.mention} · {system.cmd('panel')}")
     else:
-        problems = ticket_service.setup_problems(guild, panel, category, log)
-        lines.append(
-            f"✅ Buttons in {panel.mention}, {plural} under **{category.name}**, "
-            f"transcripts to {log.mention}"
-        )
-        lines.extend(f"⚠️ {problem}" for problem in problems)
-    if not config.get("panel_message_id"):
-        lines.append(f"⚠️ The panel isn't posted — {system.cmd('panel')}")
+        lines.append(f"Panel: {OK} {panel.mention}")
+
+    if category is None:
+        lines.append(f"Category: {WARN} deleted · {redo}")
+    else:
+        open_count, limit = tickets.get("open_count", 0), ticket_service.CATEGORY_CHANNEL_LIMIT
+        mark = WARN if open_count >= limit else OK
+        lines.append(f"Category: {mark} **{category.name}** · {open_count}/{limit} open")
+
+    if log is None:
+        lines.append(f"Transcripts: {WARN} deleted · {redo}")
+    else:
+        lines.append(f"Transcripts: {OK} {log.mention}")
+
     type_count = tickets.get("type_count", 0)
-    if type_count:
-        lines.append(
-            f"{type_count} {noun} type{'s' if type_count != 1 else ''} — {system.cmd('type list')}"
-        )
-    else:
-        lines.append(f"⚠️ No {noun} types, so the panel has no buttons — {system.cmd('type add')}")
+    lines.append(
+        f"Types: {OK} {type_count}" if type_count
+        else f"Types: {WARN} none · {system.cmd('type add')}"
+    )
+
     role_ids = tickets.get("staff_role_ids") or []
     if role_ids:
         # An embed field holds 1024 characters; a long role list would overflow it.
         shown = ", ".join(f"<@&{rid}>" for rid in role_ids[:MAX_STATUS_STAFF_ROLES])
         extra = len(role_ids) - MAX_STATUS_STAFF_ROLES
-        lines.append(
-            f"Staff: {shown}" + (f" and {extra} more — {system.cmd('role list')}" if extra > 0 else "")
-        )
+        lines.append(f"Staff: {shown}" + (f" +{extra} more" if extra > 0 else ""))
     else:
-        lines.append(f"No staff roles (only admins see {plural}) — {system.cmd('role add')}")
-    lines.append(
-        f"Open {plural}: {tickets.get('open_count', 0)} "
-        f"(at most {ticket_service.CATEGORY_CHANNEL_LIMIT} channels fit in the category)"
-    )
+        lines.append(f"Staff: {UNSET} admins only · {system.cmd('role add')}")
+
+    if panel is not None and category is not None and log is not None:
+        problems = ticket_service.setup_problems(guild, panel, category, log)
+        lines.extend(f"{WARN} {problem}" for problem in problems)
     return "\n".join(lines)
 
 
@@ -196,68 +210,88 @@ def build_status_embed(
     product_count: int = 0,
     tickets: dict | None = None,
     event_tickets: dict | None = None,
+    welcome: dict | None = None,
 ) -> disnake.Embed:
-    """The /setup status checklist: what's set on this server and what's missing."""
-    embed = disnake.Embed(
-        title=f"Setup — {guild.name}",
-        description="Everything here applies to this server only.",
-        colour=SETUP_COLOUR,
-    )
+    """The /setup status checklist: what's set on this server and what's missing.
+
+    Each row is "Label: <mark> value". A command is only shown when something
+    is missing, and a feature's mode lives in its section title.
+    """
+    embed = disnake.Embed(title=f"Setup — {guild.name}", colour=SETUP_COLOUR)
+    welcome = welcome or {}
+    welcome_mode = welcome_mode_of(welcome)
 
     embed.add_field(
-        name="Mod log",
-        value=_channel_line(guild, config.get("mod_log_channel_id"), "/setup modlog"),
+        name="General",
+        value=(
+            f"Mod log: {_channel_status(guild, config.get('mod_log_channel_id'), '/setup modlog')}\n"
+            "Test channel: "
+            + _test_channel_status(
+                guild, config, ("Welcome",) if welcome and welcome_mode == modes.TESTING else ()
+            )
+        ),
         inline=False,
     )
-    embed.add_field(name="Test channel", value=_test_channel_line(guild, config), inline=False)
 
+    watchdog_on = _is_on(config, "watchdog")
     if clans:
-        clan_text = ", ".join(
-            f"{c['clan_name'] or 'Unknown'} (`{c['clan_tag']}`)" for c in clans
-        )
-        clan_line = f"✅ {clan_text}"
+        clan_text = ", ".join(f"{c['clan_name'] or 'Unknown'} (`{c['clan_tag']}`)" for c in clans)
+        clan_status = f"{OK} {clan_text}"
     else:
-        clan_line = "⚠️ No clans — `/setup clan add`"
-    embed.add_field(
-        name="Watchdog",
-        value=(
-            f"Clans: {clan_line}\n"
-            f"Alerts: {_channel_line(guild, config.get('clan_watch_channel_id'), '/setup watchdog')}\n"
-            f"{_mode_line(config, 'watchdog')}\n"
-            "Pick rosters to watch with `/roster watch`."
-        ),
-        inline=False,
+        clan_status = f"{WARN if watchdog_on else UNSET} none · `/setup clan add`"
+    alerts = _channel_status(
+        guild, config.get("clan_watch_channel_id"), "/setup watchdog", required=watchdog_on
     )
     embed.add_field(
-        name="Roll call",
-        value=(
-            f"Reports: {_channel_line(guild, config.get('rollcall_channel_id'), '/setup rollcall')}\n"
-            f"{_mode_line(config, 'rollcall')}\n"
-            "Daily at the legend reset, for the watchdog's clans and watched rosters."
-        ),
+        name=_feature_title(config, "watchdog", "Watchdog"),
+        value=f"Alerts: {alerts}\nClans: {clan_status}",
         inline=False,
     )
 
-    for feed, label, channel_key, role_key, fix in (
-        ("x", "X posts", "twitter_channel_id", "twitter_ping_role_id", "/x setchannel"),
-        ("youtube", "YouTube videos", "youtube_channel_id", "youtube_ping_role_id", "/yt setchannel"),
+    reports = _channel_status(
+        guild,
+        config.get("rollcall_channel_id"),
+        "/setup rollcall",
+        required=_is_on(config, "rollcall"),
+    )
+    embed.add_field(
+        name=_feature_title(config, "rollcall", "Roll call"),
+        value=f"Reports: {reports}",
+        inline=False,
+    )
+
+    for feed, title, channel_key, role_key, fix in (
+        ("x", "X", "twitter_channel_id", "twitter_ping_role_id", "/x setchannel"),
+        ("youtube", "YouTube", "youtube_channel_id", "youtube_ping_role_id", "/yt setchannel"),
     ):
         if feed == "x" and not settings.X_COOKIES:
-            embed.add_field(name=label, value="Not available on this bot right now.", inline=False)
+            embed.add_field(name=title, value=f"{UNSET} Not available on this bot", inline=False)
             continue
-        lines = [_channel_line(guild, config.get(channel_key), fix)]
-        lines.append(_mode_line(config, feed))
-        lines.append(_role_line(guild, config.get(role_key), feed))
-        embed.add_field(name=label, value="\n".join(lines), inline=False)
+        channel = _channel_status(
+            guild, config.get(channel_key), fix, required=_is_on(config, feed)
+        )
+        embed.add_field(
+            name=_feature_title(config, feed, title),
+            value=f"Channel: {channel}\nPing: {_ping_status(guild, config.get(role_key))}",
+            inline=False,
+        )
 
-    if product_count:
-        purchases = (
-            f"✅ {product_count} button{'s' if product_count != 1 else ''} under `/subscribe` "
-            "— `/product list`"
+    if welcome:
+        welcome_channel = _channel_status(
+            guild, welcome.get("channel_id"), "/welcome channel", required=welcome_mode == modes.ON
+        )
+        embed.add_field(
+            name=f"Welcome · {MODE_BADGES[welcome_mode]}",
+            value=f"Channel: {welcome_channel}",
+            inline=False,
         )
     else:
-        purchases = "Not set up — `/product add` the buttons `/subscribe` should show"
-    embed.add_field(name="Purchases", value=purchases, inline=False)
+        embed.add_field(
+            name="Welcome", value=f"Channel: {UNSET} not set · `/welcome channel`", inline=False
+        )
+
+    buttons = f"{OK} {product_count}" if product_count else f"{UNSET} none · `/product add`"
+    embed.add_field(name="Purchases", value=f"`/subscribe` buttons: {buttons}", inline=False)
     embed.add_field(name="Tickets", value=tickets_line(guild, tickets), inline=False)
     embed.add_field(
         name="Event tickets",
@@ -265,7 +299,13 @@ def build_status_embed(
         inline=False,
     )
 
-    embed.set_footer(text="Run /help to see every command.")
+    attention = sum(field.value.count(WARN) for field in embed.fields)
+    embed.description = (
+        f"{WARN} **{attention} thing{'s' if attention != 1 else ''} to fix**"
+        if attention
+        else f"{OK} **Nothing to fix**"
+    )
+    embed.set_footer(text="/toggle switches features on, off or testing · /help lists every command")
     return embed
 
 
@@ -275,7 +315,7 @@ def welcome_embed() -> disnake.Embed:
         title="Thanks for adding me!",
         description=(
             "Admins: run `/setup status` to see what to set up here — mod log, "
-            "watchdog, roll call, X/YouTube post channels, tickets, event tickets and `/subscribe` buttons. "
+            "watchdog, roll call, X/YouTube post channels, welcomes, tickets, event tickets and `/subscribe` buttons. "
             "Everything is per server.\n\n"
             "Everyone: run `/help` to see what I can do."
         ),
@@ -334,9 +374,10 @@ class SetupCommands(commands.Cog):
         rows = await products.list_products(self.bot.pool, inter.guild.id)
         tickets = await ticket_status(self.bot.pool, inter.guild.id)
         event_tickets = await ticket_status(self.bot.pool, inter.guild.id, EVENT_TICKETS)
+        welcome = await welcome_storage.get_config(self.bot.pool, inter.guild.id)
         await inter.edit_original_response(
             embed=build_status_embed(
-                inter.guild, config, clans, len(rows), tickets, event_tickets
+                inter.guild, config, clans, len(rows), tickets, event_tickets, welcome
             )
         )
 

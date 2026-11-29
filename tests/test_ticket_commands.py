@@ -722,11 +722,13 @@ def test_status_shows_a_working_ticket_setup() -> None:
     }
     with patch.object(service, "setup_problems", MagicMock(return_value=[])):
         line = setup_commands.tickets_line(_status_guild([channel, category, log]), tickets)
-    assert "✅ Buttons in <#10>" in line and "**Tickets**" in line and "<#30>" in line
-    assert "2 ticket types" in line
-    assert "Staff: <@&900>" in line
-    assert "Open tickets: 12" in line
-    assert "⚠️" not in line
+    assert line.splitlines() == [
+        "Panel: ✅ <#10>",
+        f"Category: ✅ **Tickets** · 12/{service.CATEGORY_CHANNEL_LIMIT} open",
+        "Transcripts: ✅ <#30>",
+        "Types: ✅ 2",
+        "Staff: <@&900>",
+    ]
 
 
 def test_status_flags_everything_unfinished() -> None:
@@ -754,7 +756,7 @@ def test_status_summarises_a_long_staff_list_to_fit_an_embed_field() -> None:
     problems = ["My role needs these server-wide (Server Settings → Roles): " + ", ".join(["Manage Channels"] * 6) + "."]
     with patch.object(service, "setup_problems", MagicMock(return_value=problems)):
         line = setup_commands.tickets_line(_status_guild([channel, category, log]), tickets)
-    assert f"and {render.MAX_STAFF_ROLES - setup_commands.MAX_STATUS_STAFF_ROLES} more" in line
+    assert f"+{render.MAX_STAFF_ROLES - setup_commands.MAX_STATUS_STAFF_ROLES} more" in line
     assert len(line) <= 1024
 
 
@@ -765,7 +767,7 @@ def test_status_notices_a_deleted_ticket_channel() -> None:
         "staff_role_ids": [], "type_count": 1, "open_count": 0,
     }
     line = setup_commands.tickets_line(_status_guild([channel, category]), tickets)
-    assert "was deleted" in line
+    assert "Transcripts: ⚠️ deleted · `/ticket setup`" in line
 
 
 # --- thumbnails ---------------------------------------------------------------

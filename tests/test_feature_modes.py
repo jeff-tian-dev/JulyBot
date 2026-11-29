@@ -8,27 +8,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import disnake
 import pytest
 
-from database import models
 from discord_bot.commands import setup_commands
 from modules.guild_config import modes
 from modules.roster import watcher
-
-
-class _FakePoolAcquireCtx:
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self):
-        return self._conn
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        return None
-
-
-def _fake_pool(conn) -> MagicMock:
-    pool = MagicMock()
-    pool.acquire = MagicMock(return_value=_FakePoolAcquireCtx(conn))
-    return pool
+from tests.helpers import fake_pool as _fake_pool
 
 
 # --- modes -----------------------------------------------------------------------
@@ -50,39 +33,9 @@ def test_defaults_are_on_except_roll_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_set_mode_keeps_the_old_enabled_flag_in_step() -> None:
-    conn = MagicMock()
-    conn.execute = AsyncMock()
-    await modes.set_mode(_fake_pool(conn), 7, "x", modes.OFF)
-    sql, *args = conn.execute.await_args.args
-    assert "twitter_mode" in sql and "twitter_enabled" in sql
-    assert args == [7, "off", False]
-
-    await modes.set_mode(_fake_pool(conn), 7, "youtube", modes.TESTING)
-    assert conn.execute.await_args.args[1:] == (7, "testing", True)
-
-
-@pytest.mark.asyncio
-async def test_set_mode_for_roll_call_writes_only_its_mode() -> None:
-    conn = MagicMock()
-    conn.execute = AsyncMock()
-    await modes.set_mode(_fake_pool(conn), 7, "rollcall", modes.ON)
-    sql, *args = conn.execute.await_args.args
-    assert "rollcall_mode" in sql and "enabled" not in sql
-    assert args == [7, "on"]
-
-
-@pytest.mark.asyncio
 async def test_set_mode_rejects_an_unknown_mode() -> None:
     with pytest.raises(ValueError):
         await modes.set_mode(MagicMock(), 7, "x", "loud")
-
-
-def test_migration_carries_paused_feeds_over_as_off() -> None:
-    sql = models.ALTER_GUILD_SETTINGS_MODES
-    assert "twitter_mode = 'off' WHERE twitter_enabled IS FALSE" in sql
-    assert "youtube_mode = 'off' WHERE youtube_enabled IS FALSE" in sql
-    assert "rollcall_mode VARCHAR(10) NOT NULL DEFAULT 'off'" in sql
 
 
 @pytest.mark.asyncio
@@ -372,8 +325,8 @@ def test_status_shows_modes_test_channel_and_roll_call() -> None:
         embed = setup_commands.build_status_embed(guild, config, [])
     fields = {f.name: f.value for f in embed.fields}
 
-    assert "Watchdog is in testing mode" in fields["Test channel"]
-    assert "Testing" in fields["Watchdog"] and "/setup testchannel" in fields["Watchdog"]
-    assert "Off" in fields["Roll call"] and "/setup rollcall" in fields["Roll call"]
-    assert "Off" in fields["YouTube videos"]
-    assert "On" in fields["X posts"]
+    assert "Test channel: ⚠️ needed for Watchdog · `/setup testchannel`" in fields["General"]
+    assert "Watchdog · 🧪 Testing" in fields
+    assert "/setup rollcall" in fields["Roll call · ⚪ Off"]
+    assert "YouTube · ⚪ Off" in fields
+    assert "X · 🟢 On" in fields
