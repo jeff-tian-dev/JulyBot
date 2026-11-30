@@ -114,7 +114,7 @@ class SubscriptionSummary:
             parts.append(self.created.strftime("%Y-%m-%d"))
         # Both kinds can appear in one dropdown, and they mean different things
         # for how long access lasts, so the admin needs to see which is which.
-        parts.append("one-time" if self.is_one_time else "monthly")
+        parts.append("one-time" if self.is_one_time else "recurring")
         return " — ".join(parts)
 
 
@@ -157,13 +157,18 @@ def _summarize(raw) -> SubscriptionSummary:
 
     amount_cents = None
     currency = "usd"
+    period_end = data.get("current_period_end")
     items = data.get("items") or {}
     item_list = _as_dict(items).get("data") or []
     if item_list:
-        price = _as_dict(item_list[0]).get("price") or {}
-        price_data = _as_dict(price)
+        item = _as_dict(item_list[0])
+        price = item.get("price") or {}
+        price_data = _as_dict(price) if not isinstance(price, str) else {}
         amount_cents = price_data.get("unit_amount")
         currency = price_data.get("currency") or currency
+        # Since API 2025-03-31 the period lives on each item, not the
+        # subscription; the top-level read above only works on older versions.
+        period_end = item.get("current_period_end") or period_end
 
     return SubscriptionSummary(
         subscription_id=data.get("id", ""),
@@ -174,7 +179,7 @@ def _summarize(raw) -> SubscriptionSummary:
         amount_cents=amount_cents,
         currency=currency,
         created=_epoch(data.get("created")),
-        current_period_end=_epoch(data.get("current_period_end")),
+        current_period_end=_epoch(period_end),
         kind=KIND_SUBSCRIPTION,
     )
 
@@ -374,7 +379,224 @@ async def get_subscription(subscription_id: str) -> SubscriptionSummary:
     return _summarize_payment(result) if one_time else _summarize(result)
 
 
+# --- Legends subscriptions (modules/subscriptions/legends.py) -----------------
+# These WRITE to Stripe (moving a billing date, switching a price), unlike the
+# lookups above. Each is a single idempotent-by-design call: the metadata keys
+# below mark what the bot already did, so a retry after a crash can tell.
+
+# Set on a subscription once its billing date has been moved onto the cycle.
+META_CYCLE_END = "blossom_cycle_end"
+# Set on a subscription the bot switched to L1 after an upgrade purchase.
+META_UPGRADED = "blossom_upgraded"
+
+
+@dataclass(frozen=True)
+class LiveSubscription:
+    """The parts of a Stripe Subscription the Legends code reads."""
+
+    id: str
+    status: str
+    created: datetime | None
+    cancel_at_period_end: bool
+    current_period_end: datetime | None
+    item_id: str | None
+    price_id: str | None
+    customer_id: str
+    metadata: dict
+
+
+@dataclass(frozen=True)
+class CheckoutRecord:
+    """A completed Checkout Session from a Payment Link, flattened."""
+
+    session_id: str
+    payment_link_id: str | None
+    mode: str
+    paid: bool
+    created: datetime | None
+    customer_id: str
+    name: str | None
+    email: str | None
+    amount_cents: int | None
+    custom_fields: dict
+    subscription_id: str | None
+    # The expanded subscription, for mode=subscription sessions.
+    subscription: LiveSubscription | None
+
+
+def _live_subscription(raw) -> LiveSubscription:
+    data = _as_dict(raw)
+    item = {}
+    item_list = _as_dict(data.get("items") or {}).get("data") or []
+    if item_list:
+        item = _as_dict(item_list[0])
+    price = item.get("price")
+    price_id = price if isinstance(price, str) else _as_dict(price or {}).get("id")
+    customer = data.get("customer")
+    customer_id = customer if isinstance(customer, str) else _as_dict(customer or {}).get("id", "")
+    return LiveSubscription(
+        id=data.get("id", ""),
+        status=data.get("status", "unknown"),
+        created=_epoch(data.get("created")),
+        cancel_at_period_end=bool(data.get("cancel_at_period_end")),
+        current_period_end=_epoch(item.get("current_period_end") or data.get("current_period_end")),
+        item_id=item.get("id"),
+        price_id=price_id,
+        customer_id=customer_id or "",
+        metadata=dict(_as_dict(data.get("metadata") or {})),
+    )
+
+
+def _custom_field_values(fields) -> dict:
+    """{key: value} for a session's custom fields (text, numeric or dropdown)."""
+    values = {}
+    for raw in fields or []:
+        field = _as_dict(raw)
+        kind = field.get("type")
+        value = _as_dict(field.get(kind) or {}).get("value") if kind else None
+        if field.get("key") and value is not None:
+            values[field["key"]] = str(value)
+    return values
+
+
+def _checkout_record(raw) -> CheckoutRecord:
+    data = _as_dict(raw)
+    details = _as_dict(data.get("customer_details") or {})
+    customer = data.get("customer")
+    customer_id = customer if isinstance(customer, str) else _as_dict(customer or {}).get("id", "")
+    link = data.get("payment_link")
+    if isinstance(link, dict):
+        link = link.get("id")
+
+    subscription = data.get("subscription")
+    live = None
+    subscription_id = None
+    if isinstance(subscription, str):
+        subscription_id = subscription
+    elif subscription:
+        live = _live_subscription(subscription)
+        subscription_id = live.id
+
+    return CheckoutRecord(
+        session_id=data.get("id", ""),
+        payment_link_id=link,
+        mode=data.get("mode", ""),
+        paid=data.get("payment_status") == "paid",
+        created=_epoch(data.get("created")),
+        customer_id=customer_id or "",
+        name=details.get("name"),
+        email=details.get("email"),
+        amount_cents=data.get("amount_total"),
+        custom_fields=_custom_field_values(data.get("custom_fields")),
+        subscription_id=subscription_id,
+        subscription=live,
+    )
+
+
+async def list_completed_checkouts(payment_link_id: str, since: datetime) -> list[CheckoutRecord]:
+    """Every completed checkout on one Payment Link created at or after `since`.
+
+    The subscription is expanded in the same call, so a new subscriber costs no
+    extra request to read its creation time, price and status.
+    """
+    _require_key()
+
+    def _collect() -> list[CheckoutRecord]:
+        listing = stripe.checkout.Session.list(
+            payment_link=payment_link_id,
+            status="complete",
+            created={"gte": int(since.timestamp())},
+            limit=100,
+            expand=["data.subscription"],
+        )
+        return [_checkout_record(item) for item in listing.auto_paging_iter()]
+
+    try:
+        return await asyncio.to_thread(_collect)
+    except stripe.error.StripeError as exc:
+        raise StripeApiError(str(exc)) from exc
+
+
+async def get_live_subscription(subscription_id: str) -> LiveSubscription:
+    _require_key()
+    try:
+        result = await asyncio.to_thread(stripe.Subscription.retrieve, subscription_id)
+    except stripe.error.StripeError as exc:
+        raise StripeApiError(str(exc)) from exc
+    return _live_subscription(result)
+
+
+async def set_cycle_end(subscription_id: str, cycle_end: datetime) -> LiveSubscription:
+    """Move a subscription's next charge to `cycle_end`, with no credit or charge now.
+
+    Payment Links can't set a billing date, and `trial_end` is the only way to
+    move an existing subscription's: Stripe also moves `billing_cycle_anchor` to
+    it, so every later renewal stays on the cycle. `proration_behavior="none"`
+    means the buyer is neither credited for the time they already paid for nor
+    charged extra. Side effect: the status reads `trialing` until `cycle_end`.
+    """
+    _require_key()
+    try:
+        result = await asyncio.to_thread(
+            stripe.Subscription.modify,
+            subscription_id,
+            trial_end=int(cycle_end.timestamp()),
+            proration_behavior="none",
+            metadata={META_CYCLE_END: cycle_end.astimezone(timezone.utc).isoformat()},
+        )
+    except stripe.error.StripeError as exc:
+        raise StripeApiError(str(exc)) from exc
+    return _live_subscription(result)
+
+
+async def switch_price(subscription_id: str, item_id: str, price_id: str) -> LiveSubscription:
+    """Put a subscription on another price from its next charge, prorating nothing.
+
+    Both Legends prices bill every 4 weeks, so the billing date doesn't move.
+    """
+    _require_key()
+    try:
+        result = await asyncio.to_thread(
+            stripe.Subscription.modify,
+            subscription_id,
+            items=[{"id": item_id, "price": price_id}],
+            proration_behavior="none",
+            metadata={META_UPGRADED: price_id},
+        )
+    except stripe.error.StripeError as exc:
+        raise StripeApiError(str(exc)) from exc
+    return _live_subscription(result)
+
+
+async def get_link_price(payment_link_id: str) -> str:
+    """The price id of a Payment Link's (first) line item."""
+    _require_key()
+    try:
+        result = await asyncio.to_thread(
+            stripe.PaymentLink.list_line_items, payment_link_id, limit=1
+        )
+    except stripe.error.StripeError as exc:
+        raise StripeApiError(str(exc)) from exc
+    items = _as_dict(result).get("data") or []
+    if not items:
+        raise StripeApiError(f"Payment Link {payment_link_id} has no line items")
+    price = _as_dict(items[0]).get("price")
+    price_id = price if isinstance(price, str) else _as_dict(price or {}).get("id")
+    if not price_id:
+        raise StripeApiError(f"Payment Link {payment_link_id} has no price")
+    return price_id
+
+
 __all__ = [
+    "META_CYCLE_END",
+    "META_UPGRADED",
+    "CheckoutRecord",
+    "LiveSubscription",
+    "get_link_price",
+    "get_live_subscription",
+    "list_completed_checkouts",
+    "set_cycle_end",
+    "switch_price",
     "KIND_PAYMENT",
     "KIND_SUBSCRIPTION",
     "PAYMENT_SUCCEEDED",

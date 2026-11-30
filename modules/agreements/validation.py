@@ -30,6 +30,16 @@ import disnake
 from modules.agreements.document import AGREEMENT_SUMMARY
 
 
+# Load-bearing: a dispute cites what the buyer was shown, and both an unexpected
+# renewal and an unexpected lapse produce chargebacks. Legends subscriptions renew
+# every 4 weeks (modules/subscriptions/legends.py); everything else is one-time.
+# If either billing model changes, change this in the same commit.
+BILLING_DISCLOSURE = (
+    "**Legends subscriptions renew automatically every 4 weeks** until you cancel "
+    "(cancel anytime with `/managesub`). **Everything else is a one-time payment** "
+    "and is not charged again. Checkout shows which one you're buying."
+)
+
 AGREEMENT_EMBED_COLOUR = 0x2ECC71
 VOIDED_EMBED_COLOUR = 0x95A5A6
 
@@ -164,7 +174,7 @@ def status_embed(record) -> disnake.Embed:
                 f"**{buyer}:** pay for **{product}** with the button below through "
                 "Stripe. You'll accept the Terms and Conditions as part of Stripe's "
                 "checkout.\n\n"
-                "This is a **one-time payment** — nothing is charged again."
+                f"{BILLING_DISCLOSURE}"
             ),
             colour=AGREEMENT_EMBED_COLOUR,
         )
@@ -179,16 +189,15 @@ def status_embed(record) -> disnake.Embed:
         return embed
 
     # What's for sale, prices and how long access lasts are on the website (its
-    # Terms define the access period), so this copy only states what stays true
-    # however the site changes: it's one-time and does not renew.
+    # Terms define them), so this copy only states what stays true however the
+    # site changes: which purchases renew, and how to stop that.
     embed = disnake.Embed(
         title="Purchase",
         description=(
             f"**{buyer}:** pick what you're buying with a button below and pay "
             "through Stripe on our website. You'll accept the Terms and Conditions "
             "at checkout.\n\n"
-            "This is a **one-time payment** — it does **not** auto-renew, and "
-            "nothing is charged again."
+            f"{BILLING_DISCLOSURE}"
         ),
         colour=AGREEMENT_EMBED_COLOUR,
     )
@@ -230,7 +239,7 @@ def receipt_text(
     ]
 
     if record.get("product_name"):
-        lines.append(f"Product: {record['product_name']} (one-time purchase)")
+        lines.append(f"Product: {record['product_name']}")
     if record["payer_name"]:
         lines.append(f"Payer Name: {record['payer_name']}")
     if record["payment_method"]:

@@ -251,7 +251,9 @@ async def test_a_recurring_checkout_stores_its_subscription_id() -> None:
 
     assert result[0].subscription_id == "sub_9"
     assert result[0].kind == stripe_api.KIND_SUBSCRIPTION
-    assert "monthly" in result[0].label()
+    # Legends bills every 4 weeks, not monthly; the label must not promise a cadence.
+    assert "recurring" in result[0].label()
+    assert "monthly" not in result[0].label()
 
 
 @pytest.mark.asyncio

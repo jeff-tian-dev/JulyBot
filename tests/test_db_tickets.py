@@ -139,6 +139,6 @@ async def test_a_restart_never_waits_for_a_reader_of_the_ticket_or_welcome_table
         t
         for system in (TICKETS, EVENT_TICKETS)
         for t in (system.config_table, system.types_table, system.staff_table, system.tickets_table, system.buttons_table)
-    ] + ["welcome_config"]
+    ] + ["welcome_config", "legends_purchases", "purchase_alert_config"]
 
     await _restart_with_a_reader_on(db_pool, db_uri, tables)

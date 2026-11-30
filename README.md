@@ -12,13 +12,14 @@ A Discord bot for Clash of Clans clans, built around nine independent modules:
 - **Roster** — admin-managed named groups of players (by Discord user or raw CoC tag). Optionally *watch* a roster to get alerts when a member leaves or rejoins the server's clan family (set per server) and to track how long each member has been out.
 - **Ranked tracker** — looks up a player's current Ranked Battles weekly tournament group (`/group`) and renders a refreshable dashboard of defenses received this week, with no stored history — everything is fetched live from the CoC API on each refresh.
 - **Subscriptions** — `/subscribe <member>` runs a purchase through a ticket: one message carries a link button per product the server set up (e.g. "July Sub" → the website), where the buyer pays through Stripe, then advances to confirmed once an admin picks the buyer's payment out of Stripe. Terms are accepted at checkout, so there is no separate agreement step. The dropdown lists only payments made through **this server's own** Stripe Payment Links, so servers sharing one Stripe account never see each other's buyers. Confirmed purchases are recorded in `subscribers`; recurring ones are re-checked against Stripe on a schedule so cancellations and failed renewals show up on their own (a one-time payment has no status that can change, so it is not re-polled). Granting Discord access is still manual.
+- **Legends subscriptions** — the Legends Sub L2/3 and L1 Payment Links are recurring, billed every 4 weeks on fixed dates (Nov 30 2026 05:00 UTC + multiples of 28 days). Buyers pay in full at checkout and type their Discord username there; the bot finds each purchase within a minute, moves its next charge onto the cycle (the cycle after, if less than a week is left), and pings the roles set with `/setup purchasealerts`. The one-time upgrade link switches the buyer's L2/3 subscription to L1 when exactly one matches. Failed renewals, cancellations and ended subscriptions are announced too. Staff still give and remove roles; `/purchases legends` lists live subscriptions, and buyers cancel through Stripe's portal via `/managesub`. Home server only.
 - **Products** — each server's `/subscribe` buttons, managed with `/product add <label> <link>|remove|list`. Adding one scans its page for Stripe Payment Links and claims them for the server (the first server to add a link owns it); that's what scopes Confirm's list and records which product a confirmed payment was for.
 - **Roll call** — every day at the legend reset (05:00 UTC), lists the members of watched rosters who weren't in one of the server's clans at that moment, with the clan they were in instead. Posts to its own channel (`/setup rollcall`) and pings each listed Discord user.
 - **On / testing / off** — `/toggle feature:<Roll call|Watchdog|X|YouTube> mode:<On|Testing|Off>`. Testing posts the same messages to the server's test channel (`/setup testchannel`) with every ping replaced by a plain name, so nobody is notified. Off posts nothing, but tracking keeps running.
 - **Tickets** — `/ticket setup|panel|type add|type edit|type remove|type list|role add|role remove|role list`. An admin posts a panel with one button per ticket type; pressing one opens a private channel under the tickets category with that type's own message at the top. Ticket staff roles (and admins) see every ticket and close it, which saves a transcript to the log channel and deletes the channel. `/ticket button add|edit|remove|list` adds **info buttons** to the panel: pressing one shows its message only to whoever pressed it, and opens no ticket. Per server.
 - **Event tickets** — `/eventticket …`, the same subcommands as `/ticket` (info buttons included), as a second, fully separate ticket system: its own panel channel, category, log channel, ticket types, staff roles and numbering (channels are `event-<type>-<number>`). Per server.
 - **Welcome** — `/welcome channel|message|preview|toggle` (on, testing or off; testing posts in the test channel without the ping). When someone joins, the bot pings them and posts an embed in the welcome channel: the admin's title and message (placeholders `{user}` `{name}` `{server}` `{count}`), their avatar, and an optional banner. Bots aren't welcomed. Per server.
-- **Setup and help** — `/setup status|modlog|watchdog|rollcall|testchannel|clan add|clan remove|pingrole` configures a server (everything is per server); `/help` lists the commands the viewer can use. The bot posts a welcome pointing at both when it joins a server.
+- **Setup and help** — `/setup status|modlog|watchdog|rollcall|testchannel|clan add|clan remove|pingrole|purchasealerts` configures a server (everything is per server); `/help` lists the commands the viewer can use. The bot posts a welcome pointing at both when it joins a server.
 
 The Discord layer (`disnake` Cogs) is a thin shim. Each module is a plain Python package, callable and testable without a running bot.
 
@@ -95,6 +96,7 @@ JulyBot/
 |   |   `-- tracking.py       # /trackingon|off|list -- DM alerts on status change
 |   |-- subscriptions/
 |   |   |-- products.py      # per-server /subscribe buttons (label + page)
+|   |   |-- legends*.py      # Legends subscriptions: cycle alignment, upgrades, alerts
 |   |   |-- payment_links.py # which server owns which Stripe Payment Link; Confirm's list
 |   |   |-- stripe_api.py    # the only module importing `stripe`; read-only lookups
 |   |   |-- refresh.py       # scheduled re-check of stored subscriptions
@@ -191,8 +193,14 @@ cp .env.example .env   # only if setup.sh didn't already create it
 | `CLAN_WATCH_CHANNEL_ID`          | no       | `0`                                    | **Legacy** — per server via `/setup watchdog`; copied into the home server once |
 | `CLAN_WATCH_POLL_INTERVAL_MINUTES` | no     | `10`                                   | How often watched rosters are checked against the clan family |
 | `RANKED_TRACKING_POLL_INTERVAL_MINUTES` | no | `20`                              | How often tracked players' likely-to-be-hit status is checked for `/trackingon` DM alerts |
-| `STRIPE_SECRET_KEY`              | no       | empty                                   | Secret key used read-only to match product pages' Payment Links, list a server's checkouts when confirming a payment, and refresh subscriber status. Empty disables all three; the bot still runs |
-| `SUBSCRIBER_REFRESH_INTERVAL_MINUTES` | no  | `60`                                    | How often stored subscriptions are re-checked against Stripe |
+| `STRIPE_SECRET_KEY`              | no       | empty                                   | Secret key used to match product pages' Payment Links, list a server's checkouts when confirming a payment and refresh subscriber status (read-only), and for Legends to move billing dates and switch upgrades to L1 (writes). Empty disables all of it; the bot still runs |
+| `SUBSCRIBER_REFRESH_INTERVAL_MINUTES` | no  | `60`                                    | How often stored subscriptions (incl. Legends) are re-checked against Stripe |
+| `LEGENDS_L2_PAYMENT_LINK`        | no       | empty                                   | Payment Link id (`plink_…`) of the recurring Legends Sub L2/3 link. Its purchases are put on the fixed 4-week cycle and announced in `/setup purchasealerts` (home server only). This or the L1 link turns Legends on |
+| `LEGENDS_L1_PAYMENT_LINK`        | no       | empty                                   | Same, for Legends Sub L1. Also the price an upgrade switches a subscription to |
+| `LEGENDS_UPGRADE_PAYMENT_LINK`   | no       | empty                                   | One-time upgrade link. A purchase switches the buyer's L2/3 subscription to L1 when exactly one matches |
+| `LEGENDS_CYCLE_ANCHOR`           | no       | `2026-11-30T05:00:00+00:00`             | The first fixed billing date; each cycle is 28 days later. Needs a UTC offset |
+| `LEGENDS_POLL_INTERVAL_MINUTES`  | no       | `1`                                     | How often the Legends Payment Links are checked for new purchases |
+| `STRIPE_PORTAL_URL`              | no       | empty                                   | Stripe customer portal login link that `/managesub` shows. Empty = "ask staff" |
 | `TICKET_IMAGE_DIR`              | no       | `./data/tickets`                       | Where ticket panel and ticket type banner images are stored (relative paths resolve against the repo root) |
 
 Missing any required variable raises a clear `ValueError` at startup.
@@ -259,6 +267,8 @@ chmod +x deploy/*.sh                        # only if the release added new scri
 | `agreements`       | The purchase record `/subscribe` and `/agreement record` write: buyer, plus `confirmed_at` / `voided_at`. Non-Stripe purchases also carry `payment_method` / `payer_name` / `amount_cents` and the buyer's in-Discord signature |
 | `products`         | Admin-managed one-time products for `/product`: name, Stripe Payment Link, optional description. Soft-deleted (`removed_at`) so past purchases keep their product |
 | `subscribers`      | One row per purchase period (a resub adds a row, so it's a history): who, and either the Stripe subscription/payment or — for a purchase paid outside Stripe — the method and amount |
+| `legends_purchases` | One row per Legends checkout (new subscription or upgrade), found by polling Stripe: typed Discord username, tier, billing-cycle alignment, live status, and which alerts went out |
+| `purchase_alert_config` | Per server: the channel and roles Legends purchase alerts use (`/setup purchasealerts`) |
 
 See [database/models.py](database/models.py) for the exact DDL.
 
@@ -318,6 +328,9 @@ The Cogs listed in `COG_MODULES` in [discord_bot/bot.py](discord_bot/bot.py) are
 | `/purchases list [member]`       | subscriptions (admin) | live      |
 | `/purchases relink <id>`         | subscriptions (admin) | live      |
 | `/purchases archive`             | subscriptions (admin) | live      |
+| `/purchases legends`             | subscriptions (admin) | live      |
+| `/setup purchasealerts`          | subscriptions (admin) | live      |
+| `/managesub`                     | subscriptions         | live      |
 | `/product add <label> <link>`    | subscriptions (admin) | live      |
 | `/product remove <label>` / `/product list` | subscriptions (admin) | live |
 | `/setup status\|modlog\|watchdog\|rollcall\|testchannel\|pingrole` | guild_config (admin) | live |

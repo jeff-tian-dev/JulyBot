@@ -6,6 +6,7 @@ Two subcommands, both admin-only:
                                 — Stripe and non-Stripe alike
     /purchases relink <id>      repoint a row at a different Stripe payment
     /purchases archive          close out the previous month's purchases
+    /purchases legends          live Legends subscriptions, to check roles against
 
 **What relink fixes, precisely:** an admin picking the WRONG PAYMENT out of the
 Stripe dropdown when confirming. The Discord buyer is not changed — `/subscribe`
@@ -35,7 +36,8 @@ import asyncpg
 import disnake
 from disnake.ext import commands
 
-from modules.subscriptions import payment_links, stripe_api
+from modules.subscriptions import legends, payment_links, stripe_api
+from modules.subscriptions import legends_storage
 from modules.subscriptions import storage as subscriber_storage
 
 logger = logging.getLogger(__name__)
@@ -351,6 +353,48 @@ def month_start(now: datetime | None = None) -> datetime:
     return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 
+# How many subscriptions /purchases legends lists before summarising the rest
+# (keeps the embed description well under Discord's 4096 characters).
+LEGENDS_LIST_LIMIT = 60
+_STATUS_NOTES = {"trialing": "active", "past_due": "⚠️ renewal failed"}
+
+
+def build_legends_embed(rows) -> disnake.Embed:
+    """Every live Legends subscription: who (as typed), tier, standing, next charge.
+
+    `trialing` is shown as active: it's only how Stripe labels a subscription
+    whose first charge was moved onto the cycle date (see legends.py).
+    """
+    embed = disnake.Embed(title="Legends subscriptions", colour=EMBED_COLOUR)
+    if not rows:
+        embed.description = "No live Legends subscriptions."
+        return embed
+    lines = []
+    for row in rows[:LEGENDS_LIST_LIMIT]:
+        name = (row["discord_username"] or "(no username)").replace("`", "'")[:40]
+        tier = legends.TIER_LABELS.get(row["tier"], "?").replace("Legends Sub ", "")
+        status = _STATUS_NOTES.get(row["status"], row["status"])
+        end = row["current_period_end"]
+        when = (
+            f" · next <t:{int(end.replace(tzinfo=timezone.utc).timestamp())}:D>"
+            if end is not None
+            else ""
+        )
+        cancel = " · cancelling" if row["cancel_at_period_end"] else ""
+        lines.append(f"`{name}` · {tier} · {status}{when}{cancel}")
+    if len(rows) > LEGENDS_LIST_LIMIT:
+        lines.append(f"…and {len(rows) - LEGENDS_LIST_LIMIT} more")
+    embed.description = "\n".join(lines)
+    by_tier = {}
+    for row in rows:
+        by_tier[row["tier"]] = by_tier.get(row["tier"], 0) + 1
+    embed.set_footer(
+        text=" · ".join(f"{legends.TIER_LABELS.get(t, t)}: {n}" for t, n in sorted(by_tier.items(), key=lambda i: str(i[0])))
+        + " · usernames are as typed at checkout"
+    )
+    return embed
+
+
 class PurchaseCommands(commands.Cog):
     def __init__(self, bot: commands.InteractionBot) -> None:
         self.bot = bot
@@ -398,6 +442,14 @@ class PurchaseCommands(commands.Cog):
         await inter.edit_original_response(
             embed=build_list_embed(records, member=member), allowed_mentions=NO_PINGS
         )
+
+    @purchases.sub_command(
+        name="legends", description="Live Legends subscriptions (usernames as typed at checkout)."
+    )
+    async def legends_list(self, inter: disnake.ApplicationCommandInteraction) -> None:
+        await inter.response.defer(ephemeral=True)
+        rows = await legends_storage.list_live(self.bot.pool, inter.guild.id)
+        await inter.edit_original_response(embed=build_legends_embed(rows), allowed_mentions=NO_PINGS)
 
     @purchases.sub_command(
         name="relink",

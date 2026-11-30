@@ -117,13 +117,30 @@ async def test_refresh_only_polls_live_unarchived_recurring_subscriptions(db_poo
     await _subscriber(db_pool, stripe_subscription_id="sub_dead", status="canceled")
     await _subscriber(db_pool, stripe_subscription_id="pi_once", status="succeeded")
     await _manual(db_pool)
+    # Archived by a release from before 2026-11-29, when the close-out still
+    # archived subscriptions; today's archive_subscribers skips them.
     archived = await _subscriber(db_pool, stripe_subscription_id="sub_old", status="active")
-    await _backdate(db_pool, archived["id"], 40)
-    await storage.archive_subscribers(db_pool, GUILD, before=month_start(), archived_by=ADMIN)
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE subscribers SET archived_at = NOW() WHERE id = $1", archived["id"])
 
     rows = await storage.list_for_refresh(db_pool)
 
     assert [r["stripe_subscription_id"] for r in rows] == [live["stripe_subscription_id"]]
+
+
+async def test_archive_never_closes_out_a_recurring_subscription(db_pool) -> None:
+    """A live subscription's Stripe status decides its access; archiving it would
+    drop a paying subscriber (e.g. a Legends one) out of the active list."""
+    recurring = await _subscriber(db_pool, stripe_subscription_id="sub_rec", status="active")
+    one_time = await _subscriber(db_pool, stripe_subscription_id="pi_once", status="succeeded")
+    manual = await _manual(db_pool)
+    for row in (recurring, one_time, manual):
+        await _backdate(db_pool, row["id"], 40)
+
+    archived = await storage.archive_subscribers(db_pool, GUILD, before=month_start(), archived_by=ADMIN)
+
+    assert {r["id"] for r in archived} == {one_time["id"], manual["id"]}
+    assert recurring["id"] in {r["id"] for r in await storage.list_active_subscribers(db_pool, GUILD)}
 
 
 async def test_archive_closes_out_earlier_purchases_without_deleting(db_pool) -> None:
@@ -144,7 +161,7 @@ async def test_archive_closes_out_earlier_purchases_without_deleting(db_pool) ->
 
 
 async def test_archiving_again_does_not_restamp(db_pool) -> None:
-    old = await _subscriber(db_pool)
+    old = await _subscriber(db_pool, stripe_subscription_id="pi_aug", status="succeeded")
     await _backdate(db_pool, old["id"], 40)
     first = await storage.archive_subscribers(db_pool, GUILD, before=month_start(), archived_by=ADMIN)
 

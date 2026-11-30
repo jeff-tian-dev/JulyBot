@@ -939,7 +939,64 @@ BEGIN
 END $$;
 """
 
+# --- Legends subscriptions ----------------------------------------------------
+# One row per completed checkout on the Legends Payment Links (modules/subscriptions/
+# legends.py), found by polling Stripe — there is no webhook. Its own table rather
+# than `subscribers` rows: the buyer's Discord identity is only a typed username, so
+# there's no discord_id to put in subscribers' NOT NULL column. The checkout session
+# id is the primary key, so a session seen on two polls is stored once.
+#
+# kind 'subscribe' = a new L2/3 or L1 subscription; 'upgrade' = the one-time upgrade
+# link, whose stripe_subscription_id is the subscription it switched to L1 (if any).
+# All times are naive UTC, like every other TIMESTAMP column here.
+CREATE_LEGENDS_PURCHASES = """
+CREATE TABLE IF NOT EXISTS legends_purchases (
+    checkout_session_id VARCHAR(255) PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    kind VARCHAR(20) NOT NULL,
+    tier VARCHAR(10),
+    stripe_subscription_id VARCHAR(255),
+    customer_id VARCHAR(255),
+    payer_name VARCHAR(200),
+    email VARCHAR(320),
+    discord_username VARCHAR(100),
+    discord_username_norm VARCHAR(100),
+    amount_cents INTEGER,
+    paid_at TIMESTAMP NOT NULL,
+    align_state VARCHAR(20),
+    cycle_target TIMESTAMP,
+    align_error TEXT,
+    upgrade_result VARCHAR(20),
+    status VARCHAR(30),
+    cancel_at_period_end BOOLEAN NOT NULL DEFAULT FALSE,
+    current_period_end TIMESTAMP,
+    notified_at TIMESTAMP,
+    lapse_notified_status VARCHAR(30),
+    cancel_notified_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_legends_purchases_sub
+    ON legends_purchases (stripe_subscription_id) WHERE kind = 'subscribe';
+CREATE INDEX IF NOT EXISTS idx_legends_purchases_guild ON legends_purchases (guild_id);
+"""
+
+# Where a server's purchase alerts post and which roles they ping (/setup
+# purchasealerts). Own table, not guild_settings columns: a startup ALTER on
+# guild_settings waits on any session reading it (the 2026-10-29 hang).
+CREATE_PURCHASE_ALERT_CONFIG = """
+CREATE TABLE IF NOT EXISTS purchase_alert_config (
+    guild_id BIGINT PRIMARY KEY,
+    channel_id BIGINT,
+    role_ids BIGINT[] NOT NULL DEFAULT '{}',
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+"""
+
+
 ALL_TABLES = (
+    "legends_purchases",
+    "purchase_alert_config",
     "stripe_payment_links",
     "event_ticket_panel_buttons",
     "ticket_panel_buttons",
@@ -1120,6 +1177,10 @@ async def create_tables(pool: asyncpg.Pool, home_guild_id: int = 0) -> None:
         logger.info("Creating ticket panel button tables if not exist")
         await conn.execute(CREATE_TICKET_PANEL_BUTTONS)
         await conn.execute(CREATE_EVENT_TICKET_PANEL_BUTTONS)
+
+        logger.info("Creating Legends subscription tables if not exist")
+        await conn.execute(CREATE_LEGENDS_PURCHASES)
+        await conn.execute(CREATE_PURCHASE_ALERT_CONFIG)
 
 
 async def drop_tables(pool: asyncpg.Pool) -> None:

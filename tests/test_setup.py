@@ -96,7 +96,9 @@ def test_status_says_nothing_to_fix_when_everything_is_set() -> None:
 def test_status_counts_the_subscribe_buttons() -> None:
     with patch.object(setup_commands, "settings", SimpleNamespace(X_COOKIES="")):
         fields = _fields(setup_commands.build_status_embed(_guild(), {}, [], 2))
-    assert fields["Purchases"] == "`/subscribe` buttons: ✅ 2"
+    assert fields["Purchases"] == (
+        "`/subscribe` buttons: ✅ 2\nAlerts: ➖ not set · `/setup purchasealerts`"
+    )
 
 
 def test_status_shows_configured_values_and_missing_permissions() -> None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from dotenv import load_dotenv
 
@@ -58,6 +59,25 @@ def _int_with_legacy(name: str, legacy: str, default: int) -> int:
         ) from e
 
 
+def _aware_datetime(name: str, default: str) -> str:
+    """An ISO-8601 timestamp with an explicit UTC offset, returned as given.
+
+    Validated here so a typo stops startup with a clear message instead of
+    silently shifting every billing date. The offset is required: a naive time
+    would be read in the machine's zone.
+    """
+    raw = os.getenv(name) or default
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as e:
+        raise ValueError(f"Environment variable {name!r} must be an ISO-8601 time, got {raw!r}") from e
+    if parsed.tzinfo is None:
+        raise ValueError(
+            f"Environment variable {name!r} needs a UTC offset (e.g. +00:00), got {raw!r}"
+        )
+    return raw
+
+
 def _csv(name: str, default: str = "") -> list[str]:
     raw = os.getenv(name, default)
     return [item.strip() for item in raw.split(",") if item.strip()]
@@ -107,12 +127,24 @@ class Settings:
     CLAN_WATCH_DAILY_HOUR: int = 5
     CLAN_WATCH_TIMEZONE: str = "UTC"
     RANKED_TRACKING_POLL_INTERVAL_MINUTES: int = 20
-    # Read-only use: mapping product pages' Payment Links, listing a server's
-    # checkouts when an admin confirms a payment, and re-checking status on a
-    # schedule. Deliberately NOT required —
+    # Mostly read-only (mapping product pages' Payment Links, listing a server's
+    # checkouts when an admin confirms, re-checking status). The one exception is
+    # Legends: it moves new subscriptions' billing dates and switches upgraders to
+    # L1 (modules/subscriptions/legends.py). Deliberately NOT required —
     # a missing key must never stop the Discord bot, only disable these lookups.
     STRIPE_SECRET_KEY: str = ""
     SUBSCRIBER_REFRESH_INTERVAL_MINUTES: int = 60
+    # Legends subscriptions (modules/subscriptions/legends.py). Payment Link ids
+    # (plink_…) on the operator's Stripe account, for the home server only. All
+    # empty = the feature is off. The cycle anchor is the first fixed billing date;
+    # every cycle after it is exactly 28 days later (Stripe bills in UTC).
+    LEGENDS_L2_PAYMENT_LINK: str = ""
+    LEGENDS_L1_PAYMENT_LINK: str = ""
+    LEGENDS_UPGRADE_PAYMENT_LINK: str = ""
+    LEGENDS_CYCLE_ANCHOR: str = "2026-11-30T05:00:00+00:00"
+    LEGENDS_POLL_INTERVAL_MINUTES: int = 1
+    # Stripe customer portal login link, shown by /managesub. Empty = not set up.
+    STRIPE_PORTAL_URL: str = ""
     # Where ticket panel / ticket type banner images are kept (modules/tickets/images.py).
     # A relative path is resolved against the repo root, not the working directory.
     TICKET_IMAGE_DIR: str = "./data/tickets"
@@ -161,6 +193,12 @@ def _load() -> Settings:
         STRIPE_SECRET_KEY=_optional("STRIPE_SECRET_KEY", ""),
         SUBSCRIBER_REFRESH_INTERVAL_MINUTES=_int("SUBSCRIBER_REFRESH_INTERVAL_MINUTES", 60),
         TICKET_IMAGE_DIR=_optional("TICKET_IMAGE_DIR", "./data/tickets"),
+        LEGENDS_L2_PAYMENT_LINK=_optional("LEGENDS_L2_PAYMENT_LINK", ""),
+        LEGENDS_L1_PAYMENT_LINK=_optional("LEGENDS_L1_PAYMENT_LINK", ""),
+        LEGENDS_UPGRADE_PAYMENT_LINK=_optional("LEGENDS_UPGRADE_PAYMENT_LINK", ""),
+        LEGENDS_CYCLE_ANCHOR=_aware_datetime("LEGENDS_CYCLE_ANCHOR", "2026-11-30T05:00:00+00:00"),
+        LEGENDS_POLL_INTERVAL_MINUTES=_int("LEGENDS_POLL_INTERVAL_MINUTES", 1),
+        STRIPE_PORTAL_URL=_optional("STRIPE_PORTAL_URL", ""),
     )
 
 

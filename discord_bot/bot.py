@@ -32,6 +32,7 @@ COG_MODULES = (
     "discord_bot.commands.subscribe_commands",
     "discord_bot.commands.purchase_commands",
     "discord_bot.commands.product_commands",
+    "discord_bot.commands.managesub_commands",
     "discord_bot.commands.setup_commands",
     "discord_bot.commands.ticket_commands",
     "discord_bot.commands.event_ticket_commands",

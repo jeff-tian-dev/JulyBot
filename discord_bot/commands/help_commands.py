@@ -37,6 +37,7 @@ CATEGORIES = {
     "PurchaseCommands": "Purchases",
     "AgreementCommands": "Purchases",
     "ProductCommands": "Purchases",
+    "ManageSubCommands": "Purchases",
     "HelpCommands": "Help",
 }
 

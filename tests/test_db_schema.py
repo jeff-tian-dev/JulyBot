@@ -67,4 +67,7 @@ async def test_create_tables_rebuilds_from_nothing(db_pool) -> None:
 
     await create_tables(db_pool, HOME_GUILD_ID)
 
-    assert {"tickets", "event_tickets", "welcome_config", "subscribers", "stripe_payment_links"} <= await _tables(db_pool)
+    assert {
+        "tickets", "event_tickets", "welcome_config", "subscribers", "stripe_payment_links",
+        "legends_purchases", "purchase_alert_config",
+    } <= await _tables(db_pool)

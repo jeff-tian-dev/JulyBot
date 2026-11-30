@@ -18,6 +18,8 @@ from modules.legend_tracker.snapshots import save_snapshot
 from modules.ranked_tracker.tracking import poll_ranked_tracking
 from modules.roster.rollcall import run_rollcall
 from modules.roster.watcher import poll_watchdog, run_daily_watchlist
+from modules.subscriptions import legends
+from modules.subscriptions.legends_alerts import post_events as post_legends_events
 from modules.subscriptions.refresh import refresh_subscribers
 from modules.x_monitor.poller import poll_website_accounts, poll_x_accounts
 from modules.youtube_feed.poller import poll_youtube_channels
@@ -279,6 +281,42 @@ async def subscriber_refresh_job(pool: asyncpg.Pool) -> None:
     await _run_with_timeout(_body(), job_id="refresh_subscribers", timeout_seconds=timeout)
 
 
+async def legends_poll_job(pool: asyncpg.Pool, bot: disnake.Client) -> None:
+    """Scheduled job: pick up new Legends purchases, put them on the cycle, alert staff."""
+    timeout = _interval_job_timeout(settings.LEGENDS_POLL_INTERVAL_MINUTES)
+
+    async def _body() -> None:
+        try:
+            events = await legends.poll_legends(pool)
+            if events:
+                summary = await post_legends_events(pool, bot, events)
+                # Events wait (and recur) while no alert channel is set; don't log those every run.
+                if summary["posted"] or summary["errors"]:
+                    logger.info("Legends poll summary: %s", summary)
+        except Exception:
+            logger.exception("legends poll raised")
+
+    await _run_with_timeout(_body(), job_id="poll_legends", timeout_seconds=timeout)
+
+
+async def legends_refresh_job(pool: asyncpg.Pool, bot: disnake.Client) -> None:
+    """Scheduled job: re-read Legends subscriptions for failed renewals and cancellations."""
+    timeout = _interval_job_timeout(settings.SUBSCRIBER_REFRESH_INTERVAL_MINUTES)
+
+    async def _body() -> None:
+        try:
+            events = await legends.refresh_legends(pool)
+            if events:
+                summary = await post_legends_events(pool, bot, events)
+                # Events wait (and recur) while no alert channel is set; don't log those every run.
+                if summary["posted"] or summary["errors"]:
+                    logger.info("Legends refresh summary: %s", summary)
+        except Exception:
+            logger.exception("legends refresh raised")
+
+    await _run_with_timeout(_body(), job_id="refresh_legends", timeout_seconds=timeout)
+
+
 async def stuck_session_job(pool: asyncpg.Pool) -> None:
     """Scheduled job: end DB sessions left stuck mid-query by dead connections."""
     timeout = _interval_job_timeout(_STUCK_SESSION_CHECK_INTERVAL_MINUTES)
@@ -398,5 +436,24 @@ def create_scheduler(pool: asyncpg.Pool, bot: disnake.Client) -> AsyncIOSchedule
         )
     else:
         logger.info("STRIPE_SECRET_KEY not set; subscriber refresh job not registered")
+
+    # Legends needs the key AND at least one Legends Payment Link.
+    if legends.is_configured():
+        scheduler.add_job(
+            legends_poll_job,
+            trigger=IntervalTrigger(minutes=settings.LEGENDS_POLL_INTERVAL_MINUTES),
+            kwargs={"pool": pool, "bot": bot},
+            id="poll_legends",
+            replace_existing=True,
+        )
+        scheduler.add_job(
+            legends_refresh_job,
+            trigger=IntervalTrigger(minutes=settings.SUBSCRIBER_REFRESH_INTERVAL_MINUTES),
+            kwargs={"pool": pool, "bot": bot},
+            id="refresh_legends",
+            replace_existing=True,
+        )
+    else:
+        logger.info("Legends Payment Links not configured; Legends jobs not registered")
 
     return scheduler

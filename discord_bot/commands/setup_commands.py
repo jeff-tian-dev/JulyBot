@@ -17,7 +17,8 @@ from disnake.ext import commands
 from config.settings import settings
 from modules.guild_config import modes, storage
 from modules.guild_config.setup import SetupError, add_family_clan
-from modules.subscriptions import products
+from modules.subscriptions import legends, products
+from modules.subscriptions import legends_storage
 from modules.tickets import service as ticket_service
 from modules.tickets import storage as ticket_storage
 from modules.tickets.systems import EVENT_TICKETS, TICKETS, TicketSystem
@@ -42,6 +43,8 @@ SET_CHANNEL_COMMANDS = {
 }
 # How many ticket staff roles /setup status names before summarising the rest.
 MAX_STATUS_STAFF_ROLES = 5
+# How many roles one purchase alert can ping.
+MAX_ALERT_ROLES = 3
 # What the bot needs in any channel it posts embeds to.
 POSTING_PERMS = ("view_channel", "send_messages", "embed_links")
 
@@ -193,6 +196,27 @@ def tickets_line(
     return "\n".join(lines)
 
 
+def purchase_alerts_status(guild: disnake.Guild, config: dict | None) -> str:
+    """Where Legends purchase alerts go. Only needed on the server Legends belongs to."""
+    needed = legends.is_configured() and guild.id == settings.DISCORD_GUILD_ID
+    config = config or {}
+    channel = _channel_status(
+        guild, config.get("channel_id"), "/setup purchasealerts", required=needed
+    )
+    if not config.get("channel_id"):
+        return channel
+    roles = []
+    for role_id in config.get("role_ids") or []:
+        role = guild.get_role(role_id)
+        if role is None:
+            roles.append(f"{WARN} deleted role")
+        elif not role.mentionable and not guild.me.guild_permissions.mention_everyone:
+            roles.append(f"{WARN} {role.mention} not mentionable")
+        else:
+            roles.append(role.mention)
+    return f"{channel} · pings {', '.join(roles) if roles else 'nobody'}"
+
+
 async def ticket_status(pool, guild_id: int, system: TicketSystem = TICKETS) -> dict:
     """What tickets_line needs, for one server and one ticket system."""
     return {
@@ -211,6 +235,7 @@ def build_status_embed(
     tickets: dict | None = None,
     event_tickets: dict | None = None,
     welcome: dict | None = None,
+    purchase_alerts: dict | None = None,
 ) -> disnake.Embed:
     """The /setup status checklist: what's set on this server and what's missing.
 
@@ -291,7 +316,11 @@ def build_status_embed(
         )
 
     buttons = f"{OK} {product_count}" if product_count else f"{UNSET} none · `/product add`"
-    embed.add_field(name="Purchases", value=f"`/subscribe` buttons: {buttons}", inline=False)
+    embed.add_field(
+        name="Purchases",
+        value=f"`/subscribe` buttons: {buttons}\nAlerts: {purchase_alerts_status(guild, purchase_alerts)}",
+        inline=False,
+    )
     embed.add_field(name="Tickets", value=tickets_line(guild, tickets), inline=False)
     embed.add_field(
         name="Event tickets",
@@ -375,9 +404,17 @@ class SetupCommands(commands.Cog):
         tickets = await ticket_status(self.bot.pool, inter.guild.id)
         event_tickets = await ticket_status(self.bot.pool, inter.guild.id, EVENT_TICKETS)
         welcome = await welcome_storage.get_config(self.bot.pool, inter.guild.id)
+        alerts = await legends_storage.get_alert_config(self.bot.pool, inter.guild.id)
         await inter.edit_original_response(
             embed=build_status_embed(
-                inter.guild, config, clans, len(rows), tickets, event_tickets, welcome
+                inter.guild,
+                config,
+                clans,
+                len(rows),
+                tickets,
+                event_tickets,
+                welcome,
+                dict(alerts) if alerts else None,
             )
         )
 
@@ -509,6 +546,55 @@ class SetupCommands(commands.Cog):
                 "\n⚠️ That role isn't mentionable and I don't have Mention Everyone, "
                 "so the ping won't notify anyone until one of those changes."
             )
+        await inter.response.send_message(message, ephemeral=True, allowed_mentions=NO_PINGS)
+
+    @setup_group.sub_command(
+        name="purchasealerts",
+        description="Set where new Legends subscriptions, upgrades and lapses are announced, and who's pinged.",
+    )
+    async def purchasealerts(
+        self,
+        inter: disnake.ApplicationCommandInteraction,
+        channel: disnake.TextChannel = commands.Param(
+            default=None, description="Leave empty to turn purchase alerts off."
+        ),
+        role: disnake.Role = commands.Param(default=None, description="A role to ping."),
+        role2: disnake.Role = commands.Param(default=None, description="Another role to ping."),
+        role3: disnake.Role = commands.Param(default=None, description="Another role to ping."),
+    ) -> None:
+        roles = list({r.id: r for r in (role, role2, role3) if r is not None}.values())
+        if any(r.is_default() for r in roles):
+            await inter.response.send_message(
+                "Pick specific roles — pinging @everyone on every purchase isn't allowed.",
+                ephemeral=True,
+            )
+            return
+        if channel is None:
+            await legends_storage.set_alert_config(
+                self.bot.pool, inter.guild.id, channel_id=None, role_ids=[]
+            )
+            await inter.response.send_message("Purchase alerts turned off.", ephemeral=True)
+            return
+        missing = missing_post_perms(channel)
+        if missing:
+            await inter.response.send_message(
+                f"I can't post in {channel.mention} — I'm missing: {', '.join(missing)}. "
+                "Fix the channel's permissions and try again.",
+                ephemeral=True,
+            )
+            return
+        await legends_storage.set_alert_config(
+            self.bot.pool, inter.guild.id, channel_id=channel.id, role_ids=[r.id for r in roles]
+        )
+        who = ", ".join(r.mention for r in roles) if roles else "nobody"
+        message = f"Purchase alerts will post in {channel.mention} and ping {who}."
+        if any(not r.mentionable for r in roles) and not inter.guild.me.guild_permissions.mention_everyone:
+            message += (
+                "\n⚠️ A role isn't mentionable and I don't have Mention Everyone, "
+                "so it won't be notified until one of those changes."
+            )
+        if inter.guild.id != settings.DISCORD_GUILD_ID:
+            message += "\nNote: Legends subscriptions belong to the bot's home server, so nothing posts here yet."
         await inter.response.send_message(message, ephemeral=True, allowed_mentions=NO_PINGS)
 
     @commands.slash_command(

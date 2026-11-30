@@ -95,16 +95,18 @@ async def test_the_most_products_still_fit_on_one_message() -> None:
     assert len(view.children) == MAX_PRODUCTS_PER_GUILD + 2  # + Confirm, Cancel
 
 
-def test_pending_copy_discloses_that_the_purchase_does_not_renew() -> None:
+def test_pending_copy_discloses_which_purchases_renew() -> None:
     """The billing disclosure is load-bearing, not decoration, and it cuts both
     ways: an unexpected second charge produces chargebacks, and so does a buyer
     who expected access to continue and finds it lapsed. A dispute cites what
-    the buyer was shown. If the billing model changes back to recurring, this
-    assertion should fail and force the copy to change with it."""
+    the buyer was shown. Since 2026-11-29 Legends subscriptions renew every 4
+    weeks and everything else is one-time; if either changes, this should fail
+    and force the copy to change with it."""
     description = status_embed(_row()).description.lower()
-    assert "one-time" in description
-    assert "not** auto-renew" in description
-    assert "billed automatically" not in description
+    assert "renew automatically every 4 weeks" in description
+    assert "/managesub" in description
+    assert "one-time payment" in description
+    assert "does **not** auto-renew" not in description
     # What's for sale is per server now; the copy must not name a tier.
     assert "tier" not in description
 

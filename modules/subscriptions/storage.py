@@ -181,15 +181,23 @@ async def archive_subscribers(
     Only touches rows not already archived, so re-running it is a no-op rather
     than restamping the timestamp and losing when the close-out actually
     happened. Returning the rows lets the caller report what changed.
+
+    **Recurring subscriptions (`sub_…`) are never archived.** Their Stripe
+    status, kept current by the refresh job, is what says whether they still
+    grant access; archiving one would drop a paying subscriber out of the
+    active list. Only one-time and manual purchases need a close-out.
     """
     async with pool.acquire() as conn:
         return await conn.fetch(
-            """
+            # Raw string: the backslash is SQL's LIKE escape for a literal
+            # underscore, not a Python escape.
+            r"""
             UPDATE subscribers
             SET archived_at = NOW(), archived_by = $3, updated_at = NOW()
             WHERE guild_id = $1
               AND created_at < $2
               AND archived_at IS NULL
+              AND (stripe_subscription_id IS NULL OR stripe_subscription_id NOT LIKE 'sub\_%')
             RETURNING *;
             """,
             guild_id,
