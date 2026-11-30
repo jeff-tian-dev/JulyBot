@@ -22,6 +22,8 @@ KIND_UPGRADE = "upgrade"
 
 TIER_L2 = "l2"
 TIER_L1 = "l1"
+# The UG server's only tier. Never upgraded and never matched by an upgrade.
+TIER_UG = "ug"
 
 # align_state values. NULL is never stored for a subscribe row.
 ALIGN_PENDING = "pending"

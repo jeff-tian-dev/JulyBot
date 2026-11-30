@@ -23,14 +23,15 @@ pytestmark = [pytest.mark.db, pytest.mark.asyncio]
 
 UTC = timezone.utc
 GUILD = 1
-L2, L1, UP = "plink_l2", "plink_l1", "plink_up"
-PRICES = {L2: "price_l2", L1: "price_l1", UP: "price_up"}
+UG_GUILD = 2
+L2, L1, UP, UG = "plink_l2", "plink_l1", "plink_up", "plink_ug"
+PRICES = {L2: "price_l2", L1: "price_l1", UP: "price_up", UG: "price_ug"}
 
 
 class FakeStripe:
     def __init__(self) -> None:
         self.subs: dict[str, LiveSubscription] = {}
-        self.checkouts: dict[str, list[CheckoutRecord]] = {L2: [], L1: [], UP: []}
+        self.checkouts: dict[str, list[CheckoutRecord]] = {L2: [], L1: [], UP: [], UG: []}
         self.modify_calls: list[tuple] = []
         self.fail_next_modify: str | None = None
         self._n = 0
@@ -116,6 +117,8 @@ def fake():
         LEGENDS_L2_PAYMENT_LINK=L2,
         LEGENDS_L1_PAYMENT_LINK=L1,
         LEGENDS_UPGRADE_PAYMENT_LINK=UP,
+        LEGENDS_UG_PAYMENT_LINK=UG,
+        LEGENDS_UG_GUILD_ID=UG_GUILD,
         LEGENDS_CYCLE_ANCHOR="2026-11-30T05:00:00+00:00",
     )
     legends._price_cache.clear()
@@ -366,3 +369,51 @@ async def test_list_live_and_alert_config(db_pool, fake) -> None:
     await storage.set_alert_config(db_pool, GUILD, channel_id=6, role_ids=[12])
     config = await storage.get_alert_config(db_pool, GUILD)
     assert (config["channel_id"], list(config["role_ids"])) == (6, [12])
+
+
+# --- two servers ----------------------------------------------------------------
+
+
+async def test_a_ug_purchase_belongs_to_the_ug_server_only(db_pool, fake) -> None:
+    record = fake.buy(UG)
+
+    [event] = await legends.poll_legends(db_pool)
+
+    assert event.guild_id == UG_GUILD
+    assert event.row["tier"] == storage.TIER_UG
+    assert event.row["align_state"] == storage.ALIGN_DONE
+    assert fake.modify_calls == [("cycle", record.subscription_id, legends.cycle_target(record.subscription.created))]
+    assert [r["stripe_subscription_id"] for r in await storage.list_live(db_pool, UG_GUILD)] == [record.subscription_id]
+    assert await storage.list_live(db_pool, GUILD) == []
+
+
+async def test_the_same_buyer_on_both_servers_is_not_a_double_purchase(db_pool, fake) -> None:
+    fake.buy(L2)
+    fake.buy(UG)  # same username and email, other server
+
+    events = await legends.poll_legends(db_pool)
+
+    assert {e.guild_id for e in events} == {GUILD, UG_GUILD}
+    assert all(e.related == [] for e in events)
+
+
+async def test_an_upgrade_never_touches_a_ug_subscription(db_pool, fake) -> None:
+    """UG has one tier; an upgrade from someone with only a UG sub matches nothing."""
+    fake.buy(UG)
+    upgrade = fake.buy(UP)
+
+    await legends.poll_legends(db_pool)
+
+    row = await storage.get_purchase(db_pool, upgrade.session_id)
+    assert row["upgrade_result"] == storage.UPGRADE_NO_MATCH
+    assert not [c for c in fake.modify_calls if c[0] == "price"]
+
+
+async def test_a_link_without_its_server_id_is_ignored(db_pool, fake) -> None:
+    fake.buy(UG)
+    config = SimpleNamespace(**{**vars(legends.settings), "LEGENDS_UG_GUILD_ID": 0})
+    with patch.object(legends, "settings", config):
+        assert UG not in legends.configured_links()
+        assert legends.guild_ids() == {GUILD}
+        await legends.poll_legends(db_pool)
+    assert await storage.get_purchase(db_pool, "cs_1") is None

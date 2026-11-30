@@ -372,7 +372,7 @@ def build_legends_embed(rows) -> disnake.Embed:
     lines = []
     for row in rows[:LEGENDS_LIST_LIMIT]:
         name = (row["discord_username"] or "(no username)").replace("`", "'")[:40]
-        tier = legends.TIER_LABELS.get(row["tier"], "?").replace("Legends Sub ", "")
+        tier = legends.TIER_SHORT.get(row["tier"], "?")
         status = _STATUS_NOTES.get(row["status"], row["status"])
         end = row["current_period_end"]
         when = (

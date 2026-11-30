@@ -22,8 +22,10 @@ The target is computed from when the buyer PAID (the subscription's `created`),
 never from when the bot got round to it, so a slow poll can't move a purchase
 across the 7-day line.
 
-These links are operator config for the home server (`DISCORD_GUILD_ID`) only;
-other servers' purchases are never touched.
+Each link belongs to one server: L2/3, L1 and the upgrade to the home server
+(`DISCORD_GUILD_ID`), the UG link to `LEGENDS_UG_GUILD_ID`. A purchase is stored,
+matched and announced only within its own server, so one server's staff never
+see another's buyers.
 """
 from __future__ import annotations
 
@@ -69,7 +71,14 @@ MIN_ALIGN_MARGIN = timedelta(minutes=5)
 # The Payment Links' custom field key (Stripe keys are alphanumeric only).
 USERNAME_FIELD_KEY = "discordusername"
 
-TIER_LABELS = {storage.TIER_L2: "Legends Sub L2/3", storage.TIER_L1: "Legends Sub L1"}
+TIER_LABELS = {
+    storage.TIER_L2: "Legends Sub L2/3",
+    storage.TIER_L1: "Legends Sub L1",
+    storage.TIER_UG: "UG Legends Sub",
+}
+TIER_SHORT = {storage.TIER_L2: "L2/3", storage.TIER_L1: "L1", storage.TIER_UG: "UG"}
+# Only these tiers can be upgraded (to L1); a UG subscription never is.
+UPGRADABLE_TIERS = (storage.TIER_L2, storage.TIER_L1)
 
 # Statuses after which a subscription grants nothing. `unpaid` can recover, so
 # it's still polled; the other two are terminal (TERMINAL_STATUSES).
@@ -134,24 +143,37 @@ def normalize_username(raw: str | None) -> str | None:
     return text or None
 
 
-def configured_links() -> dict[str, tuple[str, str | None]]:
-    """{plink_id: (kind, tier)} for every Legends link that's set."""
-    links: dict[str, tuple[str, str | None]] = {}
-    if settings.LEGENDS_L2_PAYMENT_LINK:
-        links[settings.LEGENDS_L2_PAYMENT_LINK] = (storage.KIND_SUBSCRIBE, storage.TIER_L2)
-    if settings.LEGENDS_L1_PAYMENT_LINK:
-        links[settings.LEGENDS_L1_PAYMENT_LINK] = (storage.KIND_SUBSCRIBE, storage.TIER_L1)
-    if settings.LEGENDS_UPGRADE_PAYMENT_LINK:
-        links[settings.LEGENDS_UPGRADE_PAYMENT_LINK] = (storage.KIND_UPGRADE, None)
-    return links
+def configured_links() -> dict[str, tuple[str, str | None, int]]:
+    """{plink_id: (kind, tier, guild_id)} for every Legends link that's set.
+
+    A link whose server id is missing (0) is left out rather than guessed:
+    posting one server's buyers to another is the failure to avoid.
+    """
+    home, ug = settings.DISCORD_GUILD_ID, settings.LEGENDS_UG_GUILD_ID
+    candidates = (
+        (settings.LEGENDS_L2_PAYMENT_LINK, storage.KIND_SUBSCRIBE, storage.TIER_L2, home),
+        (settings.LEGENDS_L1_PAYMENT_LINK, storage.KIND_SUBSCRIBE, storage.TIER_L1, home),
+        (settings.LEGENDS_UPGRADE_PAYMENT_LINK, storage.KIND_UPGRADE, None, home),
+        (settings.LEGENDS_UG_PAYMENT_LINK, storage.KIND_SUBSCRIBE, storage.TIER_UG, ug),
+    )
+    return {
+        link: (kind, tier, guild_id)
+        for link, kind, tier, guild_id in candidates
+        if link and guild_id
+    }
+
+
+def guild_ids() -> set[int]:
+    """The servers that sell a Legends subscription."""
+    return {
+        guild_id
+        for kind, _tier, guild_id in configured_links().values()
+        if kind == storage.KIND_SUBSCRIBE
+    }
 
 
 def is_configured() -> bool:
-    return bool(
-        stripe_api.is_configured()
-        and settings.DISCORD_GUILD_ID
-        and (settings.LEGENDS_L2_PAYMENT_LINK or settings.LEGENDS_L1_PAYMENT_LINK)
-    )
+    return bool(stripe_api.is_configured() and guild_ids())
 
 
 def _now() -> datetime:
@@ -182,7 +204,7 @@ async def _price_for(payment_link_id: str) -> str:
 
 
 async def _ingest(
-    pool: asyncpg.Pool, link_id: str, kind: str, tier: str | None, since: datetime
+    pool: asyncpg.Pool, link_id: str, kind: str, tier: str | None, guild_id: int, since: datetime
 ) -> int:
     """Store every new paid checkout on one link; returns how many were new."""
     records = await stripe_api.list_completed_checkouts(link_id, since)
@@ -198,7 +220,7 @@ async def _ingest(
         row = await storage.insert_purchase(
             pool,
             checkout_session_id=record.session_id,
-            guild_id=settings.DISCORD_GUILD_ID,
+            guild_id=guild_id,
             kind=kind,
             tier=tier,
             stripe_subscription_id=record.subscription_id if kind == storage.KIND_SUBSCRIBE else None,
@@ -312,9 +334,13 @@ async def _align(pool: asyncpg.Pool, row) -> None:
 async def _apply_upgrade(pool: asyncpg.Pool, row) -> None:
     """Switch the upgrader's subscription to L1, only when the match is unambiguous."""
     session_id = row["checkout_session_id"]
-    matches = await storage.find_live_subscriptions(
-        pool, row["guild_id"], username_norm=row["discord_username_norm"], email=row["email"]
-    )
+    matches = [
+        m
+        for m in await storage.find_live_subscriptions(
+            pool, row["guild_id"], username_norm=row["discord_username_norm"], email=row["email"]
+        )
+        if m["tier"] in UPGRADABLE_TIERS
+    ]
     if not matches:
         await storage.set_upgrade_result(pool, session_id, storage.UPGRADE_NO_MATCH)
         return
@@ -408,9 +434,9 @@ async def poll_legends(
     # Subscribe links first, so an upgrade bought in the same minute as its
     # subscription can find it.
     links = sorted(configured_links().items(), key=lambda item: item[1][0] != storage.KIND_SUBSCRIBE)
-    for link_id, (kind, tier) in links:
+    for link_id, (kind, tier, guild_id) in links:
         try:
-            await _ingest(pool, link_id, kind, tier, since)
+            await _ingest(pool, link_id, kind, tier, guild_id, since)
         except StripeNotConfiguredError:
             return []
         except StripeApiError as exc:

@@ -135,12 +135,17 @@ class Settings:
     STRIPE_SECRET_KEY: str = ""
     SUBSCRIBER_REFRESH_INTERVAL_MINUTES: int = 60
     # Legends subscriptions (modules/subscriptions/legends.py). Payment Link ids
-    # (plink_…) on the operator's Stripe account, for the home server only. All
-    # empty = the feature is off. The cycle anchor is the first fixed billing date;
+    # (plink_…) on the operator's Stripe account. L2/L1/upgrade belong to the home
+    # server (DISCORD_GUILD_ID); the UG link to LEGENDS_UG_GUILD_ID. All empty =
+    # the feature is off. The cycle anchor is the first fixed billing date;
     # every cycle after it is exactly 28 days later (Stripe bills in UTC).
     LEGENDS_L2_PAYMENT_LINK: str = ""
     LEGENDS_L1_PAYMENT_LINK: str = ""
     LEGENDS_UPGRADE_PAYMENT_LINK: str = ""
+    # The UG server's single-tier subscription: same cycle, same 7-day rule, no
+    # upgrades. Its purchases belong to LEGENDS_UG_GUILD_ID, never the home server.
+    LEGENDS_UG_PAYMENT_LINK: str = ""
+    LEGENDS_UG_GUILD_ID: int = 0
     LEGENDS_CYCLE_ANCHOR: str = "2026-11-30T05:00:00+00:00"
     LEGENDS_POLL_INTERVAL_MINUTES: int = 1
     # Stripe customer portal login link, shown by /managesub. Empty = not set up.
@@ -196,6 +201,8 @@ def _load() -> Settings:
         LEGENDS_L2_PAYMENT_LINK=_optional("LEGENDS_L2_PAYMENT_LINK", ""),
         LEGENDS_L1_PAYMENT_LINK=_optional("LEGENDS_L1_PAYMENT_LINK", ""),
         LEGENDS_UPGRADE_PAYMENT_LINK=_optional("LEGENDS_UPGRADE_PAYMENT_LINK", ""),
+        LEGENDS_UG_PAYMENT_LINK=_optional("LEGENDS_UG_PAYMENT_LINK", ""),
+        LEGENDS_UG_GUILD_ID=_int("LEGENDS_UG_GUILD_ID", 0),
         LEGENDS_CYCLE_ANCHOR=_aware_datetime("LEGENDS_CYCLE_ANCHOR", "2026-11-30T05:00:00+00:00"),
         LEGENDS_POLL_INTERVAL_MINUTES=_int("LEGENDS_POLL_INTERVAL_MINUTES", 1),
         STRIPE_PORTAL_URL=_optional("STRIPE_PORTAL_URL", ""),

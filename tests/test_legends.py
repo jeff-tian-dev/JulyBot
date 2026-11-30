@@ -93,6 +93,21 @@ def test_normalize_username(raw, expected) -> None:
     assert legends.normalize_username(raw) == expected
 
 
+def test_ug_only_is_configured_without_the_home_server_links() -> None:
+    config = SimpleNamespace(
+        DISCORD_GUILD_ID=1,
+        LEGENDS_L2_PAYMENT_LINK="",
+        LEGENDS_L1_PAYMENT_LINK="",
+        LEGENDS_UPGRADE_PAYMENT_LINK="",
+        LEGENDS_UG_PAYMENT_LINK="plink_ug",
+        LEGENDS_UG_GUILD_ID=2,
+    )
+    with patch.object(legends, "settings", config), patch.object(stripe_api, "is_configured", return_value=True):
+        assert legends.configured_links() == {"plink_ug": (storage.KIND_SUBSCRIBE, storage.TIER_UG, 2)}
+        assert legends.guild_ids() == {2}
+        assert legends.is_configured()
+
+
 def test_username_falls_back_to_the_only_custom_field() -> None:
     assert legends._username({"discordusername": "a"}) == "a"
     assert legends._username({"somethingelse": "b"}) == "b"

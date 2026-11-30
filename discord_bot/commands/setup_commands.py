@@ -197,8 +197,8 @@ def tickets_line(
 
 
 def purchase_alerts_status(guild: disnake.Guild, config: dict | None) -> str:
-    """Where Legends purchase alerts go. Only needed on the server Legends belongs to."""
-    needed = legends.is_configured() and guild.id == settings.DISCORD_GUILD_ID
+    """Where Legends purchase alerts go. Only needed on a server that sells a subscription."""
+    needed = legends.is_configured() and guild.id in legends.guild_ids()
     config = config or {}
     channel = _channel_status(
         guild, config.get("channel_id"), "/setup purchasealerts", required=needed
@@ -593,8 +593,8 @@ class SetupCommands(commands.Cog):
                 "\n⚠️ A role isn't mentionable and I don't have Mention Everyone, "
                 "so it won't be notified until one of those changes."
             )
-        if inter.guild.id != settings.DISCORD_GUILD_ID:
-            message += "\nNote: Legends subscriptions belong to the bot's home server, so nothing posts here yet."
+        if inter.guild.id not in legends.guild_ids():
+            message += "\nNote: this server doesn't sell a Legends subscription yet, so nothing posts here."
         await inter.response.send_message(message, ephemeral=True, allowed_mentions=NO_PINGS)
 
     @commands.slash_command(

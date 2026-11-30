@@ -76,7 +76,7 @@ Storage is PostgreSQL with the `pgvector` extension. Connection is raw `asyncpg`
 - **SQL is tested against a real Postgres, not by reading it.** `tests/test_db_*.py` use the `db_pool` fixture ([tests/db.py](tests/db.py)): one pgserver Postgres per session, the full `create_tables` schema in a template, and a fresh copy per test. Mark them `pytestmark = [pytest.mark.db, pytest.mark.asyncio]`. A new storage function or migration gets a `db` test that runs it and checks the outcome. **Don't assert on SQL text** (`assert "ON CONFLICT" in sql`): a mock accepts any SQL, so those tests pass on broken queries and fail on harmless rewording.
 - Mocked pools are still right for Python logic around the DB (validation before any query, error branches, race-lost paths): `from tests.helpers import fake_pool`. Don't copy the helper into test files.
 - HTTP calls are mocked with `unittest.mock.patch.object(module, "fn", AsyncMock(...))`. Never make real CoC API, YouTube, X or Stripe calls in tests.
-- Run: `python -m pytest tests/` (~11s; `-m db` for just the Postgres tests, `-m "not db"` to skip them). As of 2026-11-29: 997 passed.
+- Run: `python -m pytest tests/` (~11s; `-m db` for just the Postgres tests, `-m "not db"` to skip them). As of 2026-11-29: 1008 passed.
 
 ---
 
@@ -735,3 +735,10 @@ When you discover a non-obvious convention, an architectural decision, or a work
 - **Settings/Dashboard prerequisites**: customer portal = cancel at period end, plan switching **off** (a portal switch would prorate and move the date); the "trial ending" reminder email off (it would fire for every moved date); failed payments → cancel after retries (so a lapse ends as `canceled`).
 - **Unverified live when written:** that Stripe accepts `trial_end` on an *active* (non-trial) subscription with `proration_behavior="none"` and creates no credit or $0 invoice. `tests/test_db_legends.py` fakes Stripe, so it can't prove this. Verify in test mode with a test clock before going live; if it fails, `set_cycle_end` is the one place to change.
 - Tests: `tests/test_legends.py` (cycle math incl. the exact-7-days boundary, parsing with real StripeObjects, write-call arguments, rendering, posting/claims, /managesub), `tests/test_db_legends.py` (whole poll/align/upgrade/refresh flow on Postgres against a stateful fake Stripe).
+
+## 2026-11-29 — Legends for the UG server too
+
+- **Each Legends link belongs to one server**: `configured_links()` returns `{plink: (kind, tier, guild_id)}`. L2/3, L1 and the upgrade → `DISCORD_GUILD_ID`; `LEGENDS_UG_PAYMENT_LINK` → `LEGENDS_UG_GUILD_ID`, tier `ug`. A link whose server id is 0 is **dropped, not defaulted** — defaulting would post one server's buyers to another. Supersedes "home server only" in the entry above.
+- UG uses the same cycle anchor and 7-day rule. Everything per-purchase was already keyed by `guild_id` (duplicates, `/purchases legends`, alert config), so the two servers never see each other's buyers; the same buyer on both is not a "double purchase".
+- **Upgrades only ever match `l2`/`l1` subscriptions** (`UPGRADABLE_TIERS`), never `ug`, even though the guild filter already separates them — belt and braces against UG ever sharing the home server.
+- `/setup status` / `/setup purchasealerts` check `guild.id in legends.guild_ids()` instead of comparing to the home server.
