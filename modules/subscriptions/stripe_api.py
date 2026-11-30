@@ -386,7 +386,7 @@ async def get_subscription(subscription_id: str) -> SubscriptionSummary:
 
 # Set on a subscription once its billing date has been moved onto the cycle.
 META_CYCLE_END = "blossom_cycle_end"
-# Set on a subscription the bot switched to L1 after an upgrade purchase.
+# Set on a subscription the bot switched to L1: the upgrade's checkout session id.
 META_UPGRADED = "blossom_upgraded"
 
 
@@ -549,10 +549,14 @@ async def set_cycle_end(subscription_id: str, cycle_end: datetime) -> LiveSubscr
     return _live_subscription(result)
 
 
-async def switch_price(subscription_id: str, item_id: str, price_id: str) -> LiveSubscription:
+async def switch_price(
+    subscription_id: str, item_id: str, price_id: str, *, marker: str
+) -> LiveSubscription:
     """Put a subscription on another price from its next charge, prorating nothing.
 
     Both Legends prices bill every 4 weeks, so the billing date doesn't move.
+    `marker` (the upgrade's checkout session id) is stored in metadata so a
+    retry after a crash can tell its own switch from one made some other way.
     """
     _require_key()
     try:
@@ -561,7 +565,7 @@ async def switch_price(subscription_id: str, item_id: str, price_id: str) -> Liv
             subscription_id,
             items=[{"id": item_id, "price": price_id}],
             proration_behavior="none",
-            metadata={META_UPGRADED: price_id},
+            metadata={META_UPGRADED: marker},
         )
     except stripe.error.StripeError as exc:
         raise StripeApiError(str(exc)) from exc

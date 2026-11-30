@@ -39,6 +39,7 @@ from modules.subscriptions import legends_storage as storage
 from modules.subscriptions import stripe_api
 from modules.subscriptions.stripe_api import (
     META_CYCLE_END,
+    META_UPGRADED,
     TERMINAL_STATUSES,
     StripeApiError,
     StripeNotConfiguredError,
@@ -342,14 +343,20 @@ async def _apply_upgrade(pool: asyncpg.Pool, row) -> None:
         l1_price = await _price_for(settings.LEGENDS_L1_PAYMENT_LINK)
         live = await stripe_api.get_live_subscription(sub_id)
         if live.price_id == l1_price:
+            # Our own switch from a run that crashed before saving the result
+            # carries this upgrade's session id; anything else was already L1.
+            own = live.metadata.get(META_UPGRADED) == session_id
             await storage.set_tier(pool, sub_id, storage.TIER_L1)
             await storage.set_upgrade_result(
-                pool, session_id, storage.UPGRADE_ALREADY_L1, subscription_id=sub_id
+                pool,
+                session_id,
+                storage.UPGRADE_SWITCHED if own else storage.UPGRADE_ALREADY_L1,
+                subscription_id=sub_id,
             )
             return
         if not live.item_id:
             raise StripeApiError(f"subscription {sub_id} has no items")
-        await stripe_api.switch_price(sub_id, live.item_id, l1_price)
+        await stripe_api.switch_price(sub_id, live.item_id, l1_price, marker=session_id)
     except StripeApiError as exc:
         logger.warning("Couldn't switch %s to L1: %s", sub_id, exc)
         await storage.set_upgrade_result(

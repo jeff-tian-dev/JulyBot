@@ -193,11 +193,12 @@ async def test_set_cycle_end_moves_the_date_without_prorating(stripe_key) -> Non
 async def test_switch_price_keeps_the_item_and_prorates_nothing(stripe_key) -> None:
     returned = _obj(_session()["subscription"])
     with patch.object(stripe.Subscription, "modify", return_value=returned) as modify:
-        await stripe_api.switch_price("sub_1", "si_1", "price_l1")
+        await stripe_api.switch_price("sub_1", "si_1", "price_l1", marker="cs_up")
     args, kwargs = modify.call_args
     assert args == ("sub_1",)
     assert kwargs["items"] == [{"id": "si_1", "price": "price_l1"}]
     assert kwargs["proration_behavior"] == "none"
+    assert kwargs["metadata"] == {stripe_api.META_UPGRADED: "cs_up"}
 
 
 @pytest.mark.asyncio

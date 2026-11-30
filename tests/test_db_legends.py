@@ -85,14 +85,19 @@ class FakeStripe:
             self.subs[sub_id],
             status="trialing",
             current_period_end=cycle_end,
-            metadata={stripe_api.META_CYCLE_END: cycle_end.isoformat()},
+            # Stripe merges metadata keys on update; it doesn't replace the dict.
+            metadata={**self.subs[sub_id].metadata, stripe_api.META_CYCLE_END: cycle_end.isoformat()},
         )
         self.subs[sub_id] = sub
         return sub
 
-    async def switch_price(self, sub_id, item_id, price_id):
+    async def switch_price(self, sub_id, item_id, price_id, *, marker):
         self.modify_calls.append(("price", sub_id, item_id, price_id))
-        sub = replace(self.subs[sub_id], price_id=price_id)
+        sub = replace(
+            self.subs[sub_id],
+            price_id=price_id,
+            metadata={**self.subs[sub_id].metadata, stripe_api.META_UPGRADED: marker},
+        )
         self.subs[sub_id] = sub
         return sub
 
@@ -228,6 +233,20 @@ async def test_an_upgrade_switches_the_one_matching_subscription_to_l1(db_pool, 
     assert upgrade.row["stripe_subscription_id"] == "sub_1"
     assert [r["stripe_subscription_id"] for r in upgrade.related] == ["sub_1"]
     assert (await storage.get_purchase(db_pool, "cs_1"))["tier"] == storage.TIER_L1
+
+
+async def test_an_upgrade_already_applied_before_a_crash_counts_as_switched(db_pool, fake) -> None:
+    """Stripe took the switch but the DB never saved it: don't tell staff
+    "already on L1, maybe a mistake" about the bot's own switch."""
+    fake.buy(L2)
+    upgrade = fake.buy(UP)
+    fake.set("sub_1", price_id="price_l1", metadata={stripe_api.META_UPGRADED: upgrade.session_id})
+
+    await legends.poll_legends(db_pool)
+
+    row = await storage.get_purchase(db_pool, upgrade.session_id)
+    assert row["upgrade_result"] == storage.UPGRADE_SWITCHED
+    assert not [c for c in fake.modify_calls if c[0] == "price"]
 
 
 async def test_an_upgrade_in_the_same_poll_as_its_subscription_still_matches(db_pool, fake) -> None:
